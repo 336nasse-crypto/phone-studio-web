@@ -136,7 +136,37 @@
     // route, where the tuned voice arrives late and hearing
     // yourself late throws a take off (Voloco's own rule). The
     // tuned take is heard on playback either way.
-    monitorOn: true,
+    // v54 (QUEUE #173 #2): the toggle survives a reload — restored
+    // from ps.monitorOn.v1 at boot, persisted on every change (see
+    // setMonitorOn). The old default-true-on-every-boot meant a
+    // monitor he had turned off came back on the speaker after a
+    // reload, without his say-so.
+    monitorOn: PS.store.monitorOn(),
+    // v54 (Decision 2, Denasse 10:36 EST — Voloco Latency Detection
+    // video): the output route is DETECTED, never stored. There is
+    // no saved output-mode setting anywhere (the ps.outputMode.v1
+    // key is gone with the Sound-panel switch). outputMode is null
+    // until the click test measures it — 'headphones' while the
+    // clicks do not come back through the mic, 'speaker' while they
+    // do — and outputMode() below reads 'headphones' while it is
+    // still unknown, the safe route (a headphones branch needs no
+    // AEC; a speaker branch must never be guessed). routeDetecting
+    // is the single-flight guard; routeDetectAttempted stops
+    // updateMonitor re-triggering a detection that already failed
+    // (a failed detection falls back to headphones instead of
+    // looping); a route change or an explicit toggle resets it.
+    outputMode: null,
+    routeDetecting: false,
+    routeDetectPromise: null,
+    routeDetectAttempted: false,
+    // v54 follow-up (QUEUE #180/#181): a build caller (the monitor
+    // toggle, updateMonitor) that joins an in-flight boot detection
+    // (build:false) still wants the branch built when the mode
+    // lands — without this the toggle during the ~4.5 s boot
+    // detection built nothing and the monitor stayed dead until
+    // the next toggle. The boot detection alone never sets it, so
+    // the mic still opens only while recording / on a tap.
+    routeDetectBuildWanted: false,
     monitor: null, // { source, gain, chain, tune, isSpeaker, sourceStream, hotTicks, analyser, waveTimer } — the live monitor branch, or null
     tuneModuleReady: false,
     playbackTune: null, // the AudioWorkletNode that tunes take playback
@@ -170,6 +200,15 @@
     overdubCache: {}, // v13.8-light: takeId -> decoded overdub {buffer, sound, songOffsetSeconds} — a take's audio never changes after save, so re-decoding it on every record tap is pure waste
     voiceReference: null // v13.2 (item 8): Denasse's measured voice, when voice-reference.json exists — v16 WIRED it: new songs open on Natural / E minor from his voice (QUEUE #3); the reference itself is still held here for later use
   };
+
+  // v54 (QUEUE #173 #2): the ONE way the monitor toggle changes —
+  // set the flag AND persist it (ps.monitorOn.v1), so every path
+  // that turns the monitor off for him (toggle, AEC refusal, runaway
+  // guard, failed start) survives a reload exactly like his own tap.
+  function setMonitorOn(value) {
+    state.monitorOn = !!value;
+    PS.store.setMonitorOn(state.monitorOn);
+  }
 
   // ---------------------------------------------------------------- helpers
 
@@ -272,6 +311,24 @@
     clearError();
   }
 
+  /* v55 hardening: a take is only "saved" when it reads back.
+   * saveTake resolves on transaction commit; this reads the row
+   * back and verifies the blobs landed with real bytes before any
+   * caller may show Saved or delete the chunk safety copy. A
+   * failed read-back rejects into the same retry path as a failed
+   * write — the chunks stay, the take is never silently dropped. */
+  function saveTakeVerified(record) {
+    return PS.db.saveTake(record).then(function () {
+      return PS.db.getTake(record.id);
+    }).then(function (row) {
+      var ok = row && row.id === record.id &&
+        row.rawWav && row.rawWav.size > 0 &&
+        row.alignedWav && row.alignedWav.size > 0;
+      if (!ok) throw new Error('Saved take did not read back.');
+      return row;
+    });
+  }
+
   function retryFailedTakeSave() {
     var pending = state.pendingFailedTake;
     if (!pending) return;
@@ -285,7 +342,7 @@
       pending.resume();
       return;
     }
-    PS.db.saveTake(pending.record).then(function () {
+    saveTakeVerified(pending.record).then(function () {
       state.pendingFailedTake = null;
       clearError();
       pending.onSaved();
@@ -354,7 +411,7 @@
       // the web cannot. This is the honest handling.) The chunked
       // writes (Step 1B) already hold the take up to the last full
       // second on disk — the finish below saves the rest best-effort.
-      if (state.recording) finishTake(true);
+      if (state.recording) finishTake(true, 'page-hidden');
       if (state.logger) disarmLogger(false); // the mic stops on background anyway
     } else if (document.visibilityState === 'visible') {
       if (state.recording || state.calibrating) acquireWakeLock();
@@ -580,6 +637,9 @@
           if (typeof t.loopPass === 'undefined') t.loopPass = false;
         });
       });
+      // v54 (QUEUE #173 #14): the take-number counter, backfilled
+      // from the highest take on each track (see ensureTakeCounters).
+      ensureTakeCounters(s);
     });
     // v16 (QUEUE #3): the backfill above rewrites what the app
     // shows — persist it, so the stored record matches the screen.
@@ -1070,6 +1130,18 @@
       if (foundNew) {
         state.newDeviceDetected = true;
         renderCalibration();
+        // v54 (QUEUE #173 #11 + Decision 2, Denasse 10:36 EST): a
+        // new pair of headphones is a new route — the old mode is
+        // stale, so it is cleared and the route is measured again.
+        // detectOutputRoute tears any live branch down, plays the
+        // click test, and rebuilds the monitor on the detected
+        // route (its updateMonitor call); the monitor re-evaluation
+        // rides on that, not on a rebuild under the old mode.
+        // updateTransport refreshes the toggle state.
+        state.outputMode = null;
+        state.routeDetectAttempted = false;
+        detectOutputRoute();
+        updateTransport();
       }
     }).catch(function () { /* ignore */ });
   }
@@ -1255,6 +1327,7 @@
   // the live clip latch + reads the latch state) — the record path
   // calls noteLivePeak itself from onBlock; nothing else reads these.
   PS._noteLivePeak = noteLivePeak;
+  PS._takeIsSilent = takeIsSilent; // v54 (QUEUE #173 #9): exposed for the CDP tests only (cdp-v182 L10b drives the silence predicate directly) — the take + logger paths call it themselves; nothing else reads this handle.
   PS._clipState = function () { return { blocks: liveClipBlocks, clipped: liveClipped }; };
   // v38 (QUEUE #122): exposed for the CDP tests only (cdp-v161 reads
   // the monitor state + gain) — the record path calls updateMonitor
@@ -1264,13 +1337,21 @@
       on: state.monitorOn,
       running: !!state.monitor,
       gain: state.monitor ? state.monitor.gain.gain.value : null,
+      // v52 (QUEUE #170): the live monitor's OUTPUT gain (lead level x makeup) — the CDP suite reads this, not the branch gain above.
+      monitorGain: PS.audio.monitorGainValue(),
       allowed: !routeIsSlow(),
-      mode: PS.store.outputMode(),
+      mode: outputMode(),
       // v51 (QUEUE #167): speaker-monitor state for the CDP tests.
       isSpeaker: !!(state.monitor && state.monitor.isSpeaker),
       aecOn: PS.audio.monitorMicAecOn(),
       monitorMicOpen: PS.audio.monitorMicSettings() !== null,
-      speakerWanted: speakerMonitorWanted()
+      speakerWanted: speakerMonitorWanted(),
+      // v54 (QUEUE #173 #12): the runaway guard's live state, for the
+      // CDP tests — consecutive pinned ticks + the spread of the last
+      // 10 peaks (null until the branch has ticked).
+      guardHotTicks: state.monitor ? (state.monitor.hotTicks || 0) : 0,
+      guardSpread: (state.monitor && state.monitor.peakWindow && state.monitor.peakWindow.length)
+        ? (Math.max.apply(null, state.monitor.peakWindow) - Math.min.apply(null, state.monitor.peakWindow)) : null
     };
   };
   // v39 (QUEUE #123): exposed for the CDP tests only (cdp-v162 reads
@@ -1303,6 +1384,16 @@
     if (labRunning || state.recording || state.calibrating) return;
     var label = ($('lab-label').value || '').trim() || defaultLabLabel();
     labRunning = true;
+    // v54 (QUEUE #173 #4): the calibration guard is LIVE now —
+    // state.calibrating is set for the whole run, so monitorWanted /
+    // speakerMonitorWanted refuse, the monitor tears down (the clicks
+    // must not loop back through it into the measurement), and the
+    // record/play buttons disable via updateTransport. Cleared in the
+    // final .then below (which runs after the catch too), where the
+    // monitor is rebuilt if the toggle still wants it.
+    state.calibrating = true;
+    updateMonitor();
+    updateTransport();
     $('lab-run').disabled = true;
     $('lab-status').textContent = 'Opening the mic…';
     var before = PS.audio.contextInfo();
@@ -1371,6 +1462,12 @@
       showError(err && err.message ? err.message : 'The test failed. Try again.');
     }).then(function () {
       labRunning = false;
+      // v54 (QUEUE #173 #4): the guard clears AFTER the measurement —
+      // and before maybeCloseMic, which reads it. The monitor rebuilds
+      // here if the toggle still wants it.
+      state.calibrating = false;
+      updateMonitor();
+      updateTransport();
       releaseWakeLock();
       maybeCloseMic();
       $('lab-run').disabled = false;
@@ -1419,6 +1516,20 @@
   }
 
   function armLogger() {
+    if (state.logger || state.recording || state.calibrating || state.loggerArming) return;
+    // v54 (QUEUE #173 #15): the logger takes the SAME storage gate
+    // the record path has — it used to arm and hold 60 s with the
+    // disk full, and the save then failed with only an in-memory
+    // retry (a logger take has no chunks, no boot recovery). The gate
+    // refuses below 500 MB free and says so in plain words; the
+    // freeze below still happens at the real arm, inside
+    // armLoggerStart, never before the gate.
+    storageGate().then(function (allowed) {
+      if (allowed) armLoggerStart();
+    });
+  }
+
+  function armLoggerStart() {
     if (state.logger || state.recording || state.calibrating || state.loggerArming) return;
     // v22 (QUEUE #45/#46/#48): freeze the beat + sound identity at
     // ARM time — the logger's ring holds up to 60 s of audio sung
@@ -1519,7 +1630,7 @@
     }
     var track = state.selectedTrack;
     var vocal = state.session.tracks[track];
-    var takeNumber = vocal.takes.length + 1;
+    var takeNumber = reserveTakeNumber(state.session, track, 1);
     var takeId = PS.store.newId();
     var durationSeconds = snapshot.length / sr;
     // v37 (QUEUE #23): the logger take never runs analyzeTake (no
@@ -1527,6 +1638,11 @@
     // the peak + full-scale count directly, same threshold, same
     // shape as analyzeTake's clip fields.
     var loggerClip = PS.routelab.clipStats(snapshot);
+    // v54 (QUEUE #173 #9): the logger take IS silence-checked, like a
+    // recorded take — the RMS is read once and shared by the metadata
+    // and the check, so the flag can never disagree with the number.
+    var loggerRmsDb = PS.routelab.rmsDb(snapshot);
+    var loggerSilent = takeIsSilent({ rmsDb: loggerRmsDb });
     var baseName = takeFileBase(state.session.name, track, takeNumber, takeId);
     var metadata = {
       trackKind: track,
@@ -1581,7 +1697,10 @@
       narrowbandWarn: false,
       narrowbandFractionAbove7k5: null,
       takeBandwidthHz: null,
-      takeRmsDb: PS.routelab.rmsDb(snapshot),
+      takeRmsDb: loggerRmsDb,
+      // v54 (QUEUE #173 #9): no sound in the last 60 s — stamped on
+      // the metadata AND the list entry, and the save message says so.
+      silentTake: loggerSilent,
       // v37 (QUEUE #23): clipping, from the snapshot scan above.
       takePeakDbfs: loggerClip.peakDbfs,
       takeClippedSamples: loggerClip.clippedSamples,
@@ -1642,7 +1761,7 @@
         metadata: metadata,
         recordedAt: metadata.recordedAt
       };
-      PS.db.saveTake(loggerRecord).then(completeLoggerSave).catch(function (err) {
+      saveTakeVerified(loggerRecord).then(completeLoggerSave).catch(function (err) {
         console.warn('Logger take save failed:', err);
         showSaveFailedError('The last 60 seconds could not be saved — the phone may be out of space for this site. Tap "Try saving again" — the last minute is still in memory, and this is the only copy.',
           { kind: 'logger', record: loggerRecord, onSaved: completeLoggerSave });
@@ -1673,6 +1792,9 @@
         clipped: loggerClip.clipped,
         takePeakDbfs: loggerClip.peakDbfs,
         takeClippedSamples: loggerClip.clippedSamples,
+        // v54 (QUEUE #173 #9): no sound in the last 60 s — the row
+        // reads it from here, like a recorded take's silentTake.
+        silentTake: loggerSilent,
         outputLatencyDrift: false,
         loggerRecovery: true,
         // v28 (QUEUE #66): the logger take's own frozen beat
@@ -1706,12 +1828,73 @@
       // clean minute.
       if (logger.micEnded) {
         showError('The mic disconnected — the last minute was saved up to the disconnect.');
+      } else if (loggerSilent) {
+        // v54 (QUEUE #173 #9): sixty seconds of silence saves as a
+        // take, flagged — never as a normal take. Said before the
+        // clip branch: a silent take has nothing to clip.
+        showError('That take has no sound in it — the mic heard nothing. Check the mic and record it again.');
       } else if (loggerClip.clipped) {
         // v37 (QUEUE #23): the last minute clipped — said plainly, never gated.
         showError('That take clipped — the loudest peaks hit the limit. Back off the mic a little and record it again.');
       }
     }
     attemptLoggerSave();
+  }
+
+  /* v54 (QUEUE #173 #14): take numbers are NEVER reused. The old
+   * code computed takeNumber as vocal.takes.length + 1 at five
+   * independent sites — delete the last take and the next take reused
+   * its number; a boot recovery could rebuild a second take with the
+   * same number. Now every take draws from a monotonically increasing
+   * per-track counter (session.nextTakeNumbers), persisted in the
+   * session the moment a number is reserved, so a crash between the
+   * reserve and the save cannot reuse it either.
+   * - ensureTakeCounters(session): backfills the counter for old
+   *   sessions (highest take on the track + 1, or 1 when empty).
+   * - reserveTakeNumber(session, track, count): hands out `count`
+   *   numbers starting at the counter, advances it, persists.
+   * - adoptTakeNumber(session, track, number): a recovery rebuild
+   *   re-uses the number the take was born with (carried on the
+   *   recovery record); the counter is advanced past it so no later
+   *   take collides — unless a take already holds that number, in
+   *   which case it reserves a fresh one instead.
+   */
+  function ensureTakeCounters(session) {
+    if (!session) return;
+    if (!session.nextTakeNumbers || typeof session.nextTakeNumbers !== 'object') session.nextTakeNumbers = {};
+    PS.store.trackKinds(session).forEach(function (kind) {
+      var n = session.nextTakeNumbers[kind];
+      if (typeof n !== 'number' || !(n >= 1)) {
+        var highest = 0;
+        var vocal = session.tracks && session.tracks[kind];
+        (vocal && vocal.takes || []).forEach(function (t) {
+          if (typeof t.takeNumber === 'number' && t.takeNumber > highest) highest = t.takeNumber;
+        });
+        session.nextTakeNumbers[kind] = highest + 1;
+      }
+    });
+  }
+
+  function reserveTakeNumber(session, track, count) {
+    ensureTakeCounters(session);
+    var n = count && count > 1 ? count : 1;
+    var base = session.nextTakeNumbers[track];
+    session.nextTakeNumbers[track] = base + n;
+    saveSessions();
+    return base;
+  }
+
+  function adoptTakeNumber(session, track, number) {
+    ensureTakeCounters(session);
+    var vocal = session.tracks && session.tracks[track];
+    var taken = false;
+    (vocal && vocal.takes || []).forEach(function (t) {
+      if (t.takeNumber === number) taken = true;
+    });
+    if (typeof number !== 'number' || !(number >= 1) || taken) return reserveTakeNumber(session, track, 1);
+    if (number >= session.nextTakeNumbers[track]) session.nextTakeNumbers[track] = number + 1;
+    saveSessions();
+    return number;
   }
 
   // ---------------------------------------------------------------- takes
@@ -1730,8 +1913,31 @@
   }
 
   function beginTake(track) {
+    // v54 (Decision 2, Denasse 10:36 EST): the click test owns the
+    // mic while a route detection runs (~4.5 s, including the boot
+    // detection) — a take tap in that window used to fail with "A
+    // recording is already running" (startCapture rejects while the
+    // test's capture is live), and nothing was recording. Wait for
+    // the detection to settle, then start the take the tap asked
+    // for. startingTake is set first so the record button goes quiet
+    // while waiting — a second tap cannot queue a second deferred
+    // take behind the same detection.
+    if (state.routeDetecting && state.routeDetectPromise) {
+      if (state.startingTake) return;
+      state.startingTake = true;
+      updateTransport();
+      $('record-hint').textContent = 'Listening — finding out where the sound goes…';
+      state.routeDetectPromise.then(function () {
+        state.startingTake = false;
+        beginTake(track);
+      }, function () {
+        state.startingTake = false;
+        beginTake(track);
+      });
+      return;
+    }
     var active = activeCalibration();
-    var mode = PS.store.outputMode();
+    var mode = outputMode();
     var delaySeconds = null;
     if (mode === 'headphones' && active) {
       delaySeconds = active.calibration.delaySeconds;
@@ -1749,7 +1955,7 @@
     // chunked writes (Step 1B) can be keyed while the take records.
     var vocal = state.session.tracks[track];
     var takeId = PS.store.newId();
-    var takeNumber = vocal.takes.length + 1;
+    var takeNumber = reserveTakeNumber(state.session, track, 1);
     // v22 (QUEUE #45/#46/#48): the beat + sound identity is frozen at
     // the SAME point — BEFORE recording starts, synchronously at
     // function entry. A mid-take beat swap/remove or key-pill tap must
@@ -1813,6 +2019,13 @@
       }
       return overdubs;
     }).then(function (overdubs) {
+      // v54 (QUEUE #173 #5/#6/#13): RECORD IGNORES THE MUTE — freeze
+      // the stored (unmuted) layer levels before the beat + guides
+      // schedule, so the monitor, the beat and every guide vocal play
+      // at their stored levels for the whole take. A mute tap
+      // mid-take only records the request; endRecordMode (finishTake)
+      // applies it to playback when the take ends.
+      PS.audio.beginRecordMode(PS.store.layerVolumes(state.session));
       return PS.audio.startTake({
         beat: state.beat,
         overdubs: overdubs,
@@ -1856,6 +2069,10 @@
               takeId: takeId,
               sessionId: state.session.id,
               track: track,
+              // v54 (QUEUE #173 #14): the number this take was born
+              // with — a boot recovery re-adopts it instead of
+              // drawing a fresh one (see adoptTakeNumber).
+              takeNumber: takeNumber,
               key: frozenKey,
               preset: frozenPreset,
               strength: frozenStrength,
@@ -1959,7 +2176,15 @@
       var hint = state.beat
         ? 'Recording — sing when the beat starts. Keep this page open.'
         : 'Recording — sing whenever you are ready. Keep this page open.';
-      if (PS.store.outputMode() === 'speaker') {
+      // v54 (QUEUE #173 #5/#6/#13): a layer muted for playback still
+      // sounds while recording — name it, so the mute is never a
+      // mystery when he looks down mid-take.
+      var mutedNames = [];
+      ['beat'].concat(PS.store.trackKinds(state.session)).forEach(function (k) {
+        if (PS.store.layerMuted(state.session, k)) mutedNames.push(k === 'beat' ? 'Beat' : PS.store.trackName(state.session, k));
+      });
+      if (mutedNames.length) hint += ' (Muted for playback: ' + mutedNames.join(', ') + ' — you still hear it while recording.)';
+      if (outputMode() === 'speaker') {
         hint += ' If you can\'t hear the beat, plug in headphones — the take is still recording.';
       }
       $('record-hint').textContent = hint;
@@ -1980,6 +2205,10 @@
       // recording (v11): no monitor runs before the first record.
       updateMonitor();
     }).catch(function (err) {
+      // v54 (QUEUE #173 #5/#6/#13): a take that never started must
+      // not leave record mode on — the levels restore to the
+      // requested (muted) ones for playback.
+      PS.audio.endRecordMode();
       state.startingTake = false;
       $('live-strip').style.display = 'none';
       $('record-hint').textContent = '';
@@ -2251,7 +2480,11 @@
 
     var track = rec.track;
     var sr = PS.audio.sampleRate();
-    var chunkCount = rec.chunkState ? rec.chunkState.count : 0;
+    // v54 (QUEUE #173 #7): chunkCount is read AFTER the stop drain
+    // now, not here — the declaration stays so the .then below can
+    // assign it once finishStopCapture has flushed the final partial
+    // chunk. Reading it here was always one short.
+    var chunkCount = 0;
     // v25 (QUEUE #82): a chunk write failed at least once mid-take
     // — the saved take is whole (it comes from memory) but the
     // safety copy is partial; the finish messages say so below.
@@ -2265,6 +2498,23 @@
     // on state.recording === null, and a record tap in the drain
     // window waits on the drain inside startCapture.
     PS.audio.stopTake(rec.handle).then(function (result) {
+      // v54 (QUEUE #173 #7): the drain has landed — the final partial
+      // chunk's onChunk ran inside finishStopCapture, so
+      // chunkState.count now holds the true total (full chunks + the
+      // partial tail), and the metadata + savedUpToSeconds below read
+      // it from here. (QUEUE #173 #5/#6/#13): the take's players are
+      // stopped, so record mode ends here too — the requested
+      // (muted) levels restore for the auto-play that follows.
+      chunkCount = rec.chunkState ? rec.chunkState.count : 0;
+      PS.audio.endRecordMode();
+      // v54 (Decision 2): the route is detected, not stored — if the
+      // mode is still unknown after this take (first-ever user: the
+      // mic was not allowed at boot, so no detection ran), measure
+      // it now that the mic is free and the take is done. The
+      // monitor then builds on the detected route for the next take.
+      // Guarded by routeDetectAttempted inside detectOutputRoute's
+      // caller (updateMonitor) — this call only fires once.
+      if (state.outputMode === null && !state.routeDetectAttempted) detectOutputRoute();
       if (!result.samples || result.samples.length === 0 || result.firstSampleTime === null) {
         // Nothing recorded — drop any chunks so they never surface as
         // a phantom recovery on the next boot.
@@ -2315,7 +2565,7 @@
       // the mode are the ones captured at take start.
       var leadInSamples = Math.max(0, Math.round((result.anchorTime - result.firstSampleTime) * sr));
       var active = activeCalibration();
-      var mode = PS.store.outputMode();
+      var mode = outputMode();
       var delaySamples;
       var compensationSource;
       var calibrated;
@@ -2618,7 +2868,7 @@
           metadata: metadata,
           recordedAt: metadata.recordedAt
         };
-        PS.db.saveTake(takeRecord).then(completeTakeSave).catch(function (err) {
+        saveTakeVerified(takeRecord).then(completeTakeSave).catch(function (err) {
           console.warn('Take save failed:', err);
           // v17 (QUEUE #10): hold the take in memory and offer the
           // retry — the blobs are the only full copy (the chunks hold
@@ -2631,7 +2881,11 @@
         });
       }
       function completeTakeSave() {
-        vocal.takes.push(takeMeta);
+        // Idempotent: a retry after a partial completion must not
+        // list the same take twice.
+        if (!vocal.takes.some(function (t) { return t.id === takeId; })) {
+          vocal.takes.push(takeMeta);
+        }
         vocal.activeTakeId = takeId;
         saveSessions();
         // The take is saved — its chunks + recovery record have done their job.
@@ -2665,6 +2919,13 @@
           // as the mic branch: a take cut by a stall ends in
           // nothing, and that nothing is the stall's fault.
           showError('The audio cut out — your take was saved up to where it stopped. Record it again to get the rest.');
+        } else if (rec.interruptedReason === 'page-hidden') {
+          // v54 (QUEUE #173 #10): the page was hidden (backgrounded
+          // / locked) mid-take — the take saved up to the moment the
+          // page went away. Said before the silent-take and clip
+          // branches: a take cut by backgrounding ends in nothing
+          // for exactly this reason, and it never clipped.
+          showError('The page was hidden — your take was saved up to where it stopped. Keep this page open while you record.');
         } else if (silentTake) {
           // v25 (QUEUE #70): saved, flagged, never dropped — the
           // v21 rule. The take stays in the list with its "No sound"
@@ -2698,6 +2959,16 @@
         }
       }
       attemptTakeSave();
+    }).catch(function (err) {
+      // v55 hardening (QUEUE #190 trace, hang shape B): the finish
+      // chain used to die as an unhandled rejection — no error, no
+      // retry, take silently gone. Now any throw in the chain
+      // lands here: the chunks in IndexedDB are still the recovery
+      // (nothing deleted them), and he is told plainly.
+      console.warn('Take finish failed:', err);
+      showError('Something went wrong finishing the take — your audio is kept as a recovery. Close the app and reopen it to get it back.');
+      renderTracks();
+      updateTransport();
     });
   }
 
@@ -2789,7 +3060,7 @@
     // mic, so pass k is [k * loopLen, (k + 1) * loopLen).
     var leadInSamples = Math.max(0, Math.round((result.anchorTime - result.firstSampleTime) * sr));
     var active = activeCalibration();
-    var mode = PS.store.outputMode();
+    var mode = outputMode();
     var delaySamples;
     var compensationSource;
     var calibrated;
@@ -2833,7 +3104,7 @@
     }
 
     var vocal = state.session.tracks[track];
-    var baseNumber = vocal.takes.length + 1;
+    var baseNumber = reserveTakeNumber(state.session, track, passes.length);
     var outputLatencyNow = PS.audio.outputLatency();
     var calibrationOutputLatency = active && typeof active.calibration.outputLatencySeconds === 'number'
       ? active.calibration.outputLatencySeconds : null;
@@ -2885,6 +3156,10 @@
         // v41 (QUEUE #42): the audio flow stalled mid-loop — the
         // passes saved are the ones sung before the stall.
         showError('The audio cut out — your take was saved up to where it stopped. Record it again to get the rest.');
+      } else if (rec.interruptedReason === 'page-hidden') {
+        // v54 (QUEUE #173 #10): the page was hidden mid-loop — the
+        // passes saved are the ones sung before the page went away.
+        showError('The page was hidden — your take was saved up to where it stopped. Keep this page open while you record.');
       } else if (silentTake) {
         // v25 (QUEUE #70): the passes saved, flagged, never
         // dropped — same as a plain silent take.
@@ -3085,7 +3360,7 @@
       // save — if the chain breaks here, the retry resumes from
       // this pass, not from the start.
       failedPass = i;
-      return PS.db.saveTake({
+      return saveTakeVerified({
         id: takeId,
         sessionId: state.session.id,
         track: track,
@@ -4929,7 +5204,7 @@
    */
   function monitorWanted() {
     return state.monitorOn &&
-      PS.store.outputMode() === 'headphones' &&
+      outputMode() === 'headphones' &&
       !state.calibrating &&
       // Step 4A (v13.4): a slow (Bluetooth-like) route never runs
       // the live monitor — hearing yourself late throws a take off.
@@ -4949,7 +5224,7 @@
    */
   function speakerMonitorWanted() {
     return state.monitorOn &&
-      PS.store.outputMode() === 'speaker' &&
+      outputMode() === 'speaker' &&
       !state.calibrating &&
       !routeIsSlow() &&
       PS.audio.monitorMicAecOn();
@@ -4963,7 +5238,7 @@
    * from it. The take ALWAYS uses the raw stream either way.
    */
   function monitorSourcePromise() {
-    if (PS.store.outputMode() === 'speaker') return PS.audio.ensureMonitorMic();
+    if (outputMode() === 'speaker') return PS.audio.ensureMonitorMic();
     return PS.audio.ensureMic();
   }
 
@@ -5023,6 +5298,24 @@
     });
   }
 
+  /* v54 (QUEUE #173 #12): the flatness half of the runaway guard —
+   * feedback pins FLAT at max (the analyser reads the same ceiling
+   * every tick), while a loud sustained note still moves (vibrato,
+   * breath, dynamics). True only on a full 10-tick window whose
+   * max-min spread is <= 0.02. Exposed as PS._runawayIsFlat for the
+   * CDP tests (cdp-v182 L13b).
+   */
+  function runawayIsFlat(peaks) {
+    if (!peaks || peaks.length < 10) return false;
+    var lo = Infinity, hi = -Infinity;
+    for (var i = 0; i < peaks.length; i++) {
+      if (peaks[i] < lo) lo = peaks[i];
+      if (peaks[i] > hi) hi = peaks[i];
+    }
+    return (hi - lo) <= 0.02;
+  }
+  PS._runawayIsFlat = runawayIsFlat;
+
   /* v51 (QUEUE #167): builds the live monitor branch (source -> gain
    * -> full vocal chain -> monitor output) from the stream for the
    * current output mode (monitorSourcePromise: raw mic on headphones,
@@ -5066,6 +5359,7 @@
         gain.connect(analyser);
         var waveBuf = new Uint8Array(analyser.fftSize);
         state.monitor.analyser = analyser;
+        state.monitor.peakWindow = []; // v54 (QUEUE #173 #12): the last 10 peaks, for the flatness half of the runaway guard
         state.monitor.waveTimer = setInterval(function () {
           analyser.getByteTimeDomainData(waveBuf);
           var peak = 0;
@@ -5073,26 +5367,37 @@
             var v = Math.abs(waveBuf[i] - 128) / 128;
             if (v > peak) peak = v;
           }
-          livePeaks.push(peak);
-          if (livePeaks.length > 90) livePeaks.shift();
+          // v54 (QUEUE #173 #8): the live wave has ONE pusher during
+          // a take — updateRecordTimer owns livePeaks while recording,
+          // so this timer skips its push (the 90-bar window stays 9 s
+          // instead of scrolling 2x fast). The guard below still runs
+          // every tick: a squeal mid-take must still kill the monitor.
+          if (!state.recording) {
+            livePeaks.push(peak);
+            if (livePeaks.length > 90) livePeaks.shift();
+          }
           drawLiveWave();
           drawFxWave();
           // v51 (QUEUE #167): feedback runaway guard — speaker
-          // monitor only. If the mic level pins at max for a full
-          // second, the AEC is not holding and the monitor is
-          // feeding back: kill it before it squeals. A sung note
-          // has dynamics; feedback pins flat at max. The kill is
-          // a plain-words message, never a crash — and the take
-          // keeps recording (the take never hears the monitor).
+          // monitor only. v54 (QUEUE #173 #12): it kills only when
+          // the level pins at max for a full second AND flat — the
+          // old peak-only test could kill the monitor mid-line on a
+          // loud sustained note, which has dynamics; feedback pins
+          // flat at max. The kill is a plain-words message, never a
+          // crash — and the take keeps recording (the take never
+          // hears the monitor).
           if (state.monitor && state.monitor.isSpeaker) {
+            var win = state.monitor.peakWindow || (state.monitor.peakWindow = []);
+            win.push(peak);
+            if (win.length > 10) win.shift();
             if (peak >= 0.99) {
               state.monitor.hotTicks = (state.monitor.hotTicks || 0) + 1;
             } else {
               state.monitor.hotTicks = 0;
             }
-            if (state.monitor.hotTicks >= 10) {
-              console.warn('Speaker monitor killed — feedback suspected (level pinned 1s).');
-              state.monitorOn = false;
+            if (state.monitor.hotTicks >= 10 && runawayIsFlat(win)) {
+              console.warn('Speaker monitor killed — feedback suspected (level pinned flat 1s).');
+              setMonitorOn(false);
               updateTransport();
               updateMonitor();
               showError('The speaker monitor was feeding back, so it turned itself off — the polish still reaches you on playback and headphones.');
@@ -5103,7 +5408,7 @@
     });
     withTimeout(startJob, 3000, 'Monitor start timed out.').catch(function (err) {
       console.warn('Monitor could not start:', err);
-      state.monitorOn = false;
+      setMonitorOn(false);
       updateTransport();
       // v44 (QUEUE #130): the start failed, so no live branch
       // exists — re-draw the panel onto the take/empty branch
@@ -5114,6 +5419,36 @@
   }
 
   function updateMonitor() {
+    // v54 (Decision 2): the mode is DETECTED, not stored — while it
+    // is still unknown, never build a SPEAKER branch on a guess. Kick off
+    // the detection (unless a take or a lab run is using the mic, or
+    // a detection already failed — the fallback headphones branch is
+    // built by the detection's own catch) and return; the detection
+    // calls updateMonitor when the mode lands.
+    // v55 (QUEUE #179, v172): a HEADPHONES branch cannot squeal — it
+    // needs no AEC — so build it on the safe default while the mode is
+    // still unknown, instead of leaving the monitor dead. The old
+    // code returned here unconditionally, so a take that started
+    // before the first detection (mode still null, and recording
+    // blocks a fresh detection) never got a monitor at all, and
+    // neither did a toggle-on. The detection tears this branch down
+    // and rebuilds if the route turns out to be the speaker (the
+    // wrong-kind teardown below), so the guess is always corrected.
+    if (state.outputMode === null) {
+      if (!state.recording && !state.calibrating && !state.routeDetectAttempted) detectOutputRoute();
+      if (monitorWanted() && !state.routeDetecting) {
+        if (state.monitor) return;
+        buildMonitorBranch(false);
+      }
+      return;
+    }
+    // v54 (QUEUE #173 #1): a live branch of the WRONG kind — the
+    // route was re-detected under it — is torn down first, so the
+    // build below makes the branch for the detected route. Without
+    // this the old route would keep sounding until the next toggle.
+    if (state.monitor && state.monitor.isSpeaker !== (outputMode() === 'speaker')) {
+      dropMonitorBranch(state.monitor);
+    }
     if (monitorWanted()) {
       if (state.monitor) return; // already running
       buildMonitorBranch(false);
@@ -5123,15 +5458,24 @@
     // on the speaker, through the AEC mic stream. The AEC stream must
     // be opened first (async) and echo cancellation must really be on;
     // without AEC the speaker output feeds back into the mic and the
-    // monitor squeals. If the phone will not cancel the echo, this
-    // falls through silently to no monitor on the speaker (today's
-    // behaviour) — the take still records, and the polish still
-    // reaches him on playback and headphones. The explicit toggle
-    // (toggleMonitor) is the place that tells him why, in words.
-    if (state.monitorOn && PS.store.outputMode() === 'speaker' && !state.calibrating && !routeIsSlow()) {
+    // monitor squeals.
+    // v54 (QUEUE #173 #3): if the phone will not cancel the echo,
+    // the refusal is EXPLICIT now, never silent — the toggle goes off
+    // (persisted, so the next record does not silently retry it) and
+    // he is told why in toggleMonitor's own words, and the AEC
+    // stream is closed so the mic does not stay open with nothing
+    // listening. The take still records, and the polish still reaches
+    // him on playback and headphones.
+    if (state.monitorOn && outputMode() === 'speaker' && !state.calibrating && !routeIsSlow()) {
       if (state.monitor) return; // already running
       PS.audio.ensureMonitorMic().then(function () {
-        if (!PS.audio.monitorMicAecOn()) return; // no AEC — no speaker monitor, silently
+        if (!PS.audio.monitorMicAecOn()) {
+          setMonitorOn(false);
+          updateTransport();
+          PS.audio.closeMonitorMic();
+          showError('This phone will not cancel the speaker echo, so hearing yourself live on the speaker stays off — the polish still reaches you on playback and headphones.');
+          return;
+        }
         if (!speakerMonitorWanted() || state.monitor) {
           // The toggle flipped or the mode changed while the AEC
           // stream was opening — close it so the mic does not stay
@@ -5142,50 +5486,28 @@
         buildMonitorBranch(true);
       }).catch(function (err) {
         console.warn('Speaker monitor unavailable:', err);
+        PS.audio.closeMonitorMic(); // never leave a half-open AEC stream unowned
+        setMonitorOn(false);
+        updateTransport();
+        showError('Could not hear yourself — the mic did not open. Try again.');
       });
       return;
     }
     // Not wanted — tear the branch down (fade first, no click).
-    if (!state.monitor) return;
-    var mon = state.monitor;
-    state.monitor = null;
     // Step 5 (v13.6): stop the panel wave's tick with the monitor,
     // and drop the peaks it fed — the next record starts clean.
-    if (mon.waveTimer) clearInterval(mon.waveTimer);
-    livePeaks = [];
-    livePeakAccum = 0;
-    drawLiveWave();
     // v44 (QUEUE #130): the panel wave switches source with the
     // monitor — live peaks while it runs, the take when it stops —
-    // but this teardown never re-drew the panel, so after the
-    // monitor stopped the panel kept the live hint + stale bars
-    // until the next record. Re-draw now that the branch is gone.
-    drawFxWave();
-    PS.audio.ensureContext().then(function (ctx) {
-      try { mon.gain.gain.setTargetAtTime(0, ctx.currentTime, 0.01); } catch (e) { /* ignore */ }
-      setTimeout(function () {
-        try { mon.source.disconnect(); } catch (e) { /* ignore */ }
-        try { mon.gain.disconnect(); } catch (e) { /* ignore */ }
-        try { if (mon.analyser) mon.analyser.disconnect(); } catch (e) { /* ignore */ }
-        // Step 4A (v13.4): one call drops the whole chain
-        // (tune, worklet, EQ, echo) with the monitor.
-        try { mon.chain.disconnect(); } catch (e) { /* ignore */ }
-        maybeCloseMic(); // nothing needs the mic now — review plays at full quality
-      }, 120);
-    }).catch(function () {
-      try { if (mon.waveTimer) clearInterval(mon.waveTimer); } catch (e) { /* ignore */ }
-      try { mon.source.disconnect(); } catch (e) { /* ignore */ }
-      try { mon.gain.disconnect(); } catch (e) { /* ignore */ }
-      try { if (mon.analyser) mon.analyser.disconnect(); } catch (e) { /* ignore */ }
-      try { mon.chain.disconnect(); } catch (e) { /* ignore */ }
-      maybeCloseMic();
-    });
+    // the teardown re-draws the panel now that the branch is gone
+    // (dropMonitorBranch draws both waves).
+    if (!state.monitor) return;
+    dropMonitorBranch(state.monitor);
   }
 
   function toggleMonitor() {
     // Turning OFF: always allowed, whatever the mode.
     if (state.monitorOn) {
-      state.monitorOn = false;
+      setMonitorOn(false);
       updateMonitor();
       updateTransport();
       // Step 5 (v13.6): the panel's wave switches source with the
@@ -5193,25 +5515,34 @@
       drawFxWave();
       return;
     }
+    // Turning ON: an explicit tap re-runs the route detection when
+    // the mode is unknown or a past detection failed (Decision 2:
+    // the toggle is the user's way of saying "try again").
+    state.routeDetectAttempted = false;
     // Turning ON, speaker route — v51 (QUEUE #167): try the AEC
     // monitor. If the phone will not cancel the echo, the toggle
     // stays off with plain words (the polish still reaches him on
     // playback and headphones).
-    if (PS.store.outputMode() === 'speaker') {
+    if (outputMode() === 'speaker') {
       if (routeIsSlow()) {
         showError('This route adds too much delay to hear yourself live — the tune still works on playback. Try wired headphones to hear the full sound while you sing.');
         return;
       }
       PS.audio.ensureMonitorMic().then(function () {
         if (!PS.audio.monitorMicAecOn()) {
+          // Refusal must release the AEC stream: the monitor is not
+          // built, so nothing owns that mic (v51 leak: the track
+          // stayed live with zero stop calls after this warning).
+          PS.audio.closeMonitorMic();
           showError('This phone will not cancel the speaker echo, so hearing yourself live on the speaker stays off — the polish still reaches you on playback and headphones.');
           return;
         }
-        state.monitorOn = true;
+        setMonitorOn(true);
         updateMonitor();
         updateTransport();
         drawFxWave();
       }).catch(function () {
+        PS.audio.closeMonitorMic();
         showError('This phone will not cancel the speaker echo, so hearing yourself live on the speaker stays off — the polish still reaches you on playback and headphones.');
       });
       return;
@@ -5225,12 +5556,215 @@
       showError('These headphones add too much delay to hear yourself live — the tune still works on playback. Try wired headphones to hear the full sound while you sing.');
       return;
     }
-    state.monitorOn = true;
+    setMonitorOn(true);
     updateMonitor();
     updateTransport();
     // Step 5 (v13.6): the panel's wave switches source with the
     // monitor — live peaks while it runs, the take when it stops.
     drawFxWave();
+  }
+
+  /* v54 (Decision 2, Denasse 10:36 EST — his Voloco Latency
+   * Detection video): the output route is DETECTED AUTOMATICALLY,
+   * like Voloco. There is NO switch and NO saved setting — the
+   * Sound-panel mode buttons and the ps.outputMode.v1 key are gone.
+   * The route is a LIVE-DERIVED value from the click test, never a
+   * stored flag:
+   *
+   * outputMode() — the mode the routing reads: state.outputMode
+   * once measured, 'headphones' while it is still unknown. The
+   * headphones default is the SAFE one: a headphones branch needs
+   * no AEC, while a speaker branch must never be guessed (a raw-mic
+   * branch on the speaker feeds back).
+   *
+   * detectOutputRoute() — the measurement. It plays the existing
+   * click test (runClickTest: 5 clicks, the lab's mechanism under
+   * the hood) through the real output and counts how many come back
+   * through the mic: 3+ heard = SPEAKER (the phone's speaker feeds
+   * back into the mic); fewer = HEADPHONES (the sound is isolated,
+   * it never reaches the mic). The same measurement gives the
+   * round-trip latency (Voloco measured 31 ms in his video): when
+   * the clicks are heard, the median delay is saved as the active
+   * calibration exactly as the lab's saveLabCalibration does, so
+   * the beat offset + the slow-route check read it. Route detection
+   * + latency measurement are ONE mechanism (the click test), not
+   * two. A live monitor branch is torn down first — the clicks must
+   * not loop back through the monitor into the measurement — and
+   * updateMonitor rebuilds the right branch when it lands.
+   *
+   * It never runs over a take or a lab run (the clicks would
+   * pollute both): updateMonitor triggers it only when nothing is
+   * recording or calibrating, and it no-ops while either runs.
+   * Triggers: boot (mic already allowed only — no surprise prompt),
+   * devicechange (the route changed), the monitor toggle (explicit),
+   * and take end (first-ever user: the mic was not allowed at boot).
+   * A failed detection falls back to headphones (safe) instead of
+   * looping — the next route change or toggle re-runs it.
+   *
+   * Why no setSinkId / enumerateDevices route sensing: those APIs
+   * cannot report the route — setSinkId selects but never reports,
+   * and enumerateDevices audiooutput labels are generic ("Default")
+   * and permission-gated. The click test measures the path
+   * directly, which is what Voloco does.
+   *
+   * Exposed as PS.detectOutputRoute for the CDP tests (the suite
+   * drives both acoustic conditions through a loopback mic stub)
+   * and PS._outputMode / PS._routeDetectState for state reads.
+   */
+  function outputMode() {
+    return state.outputMode || 'headphones';
+  }
+  PS._outputMode = outputMode;
+
+  PS._routeDetectState = function () {
+    return {
+      mode: state.outputMode,
+      detecting: state.routeDetecting,
+      attempted: state.routeDetectAttempted
+    };
+  };
+
+  function detectOutputRoute(opts) {
+    // opts.build (default true): whether the branch is rebuilt when
+    // the mode lands. The BOOT detection passes build:false — it
+    // measures the route (v11: the mic still opens only while a
+    // take is recording, so the branch must not build at boot; the
+    // first take / toggle builds it, as on v53). Every other caller
+    // (toggle, devicechange, take end) rebuilds the branch on the
+    // detected route.
+    var buildBranch = !opts || opts.build !== false;
+    if (state.routeDetecting) {
+      // Joining an in-flight detection: a caller that wants the
+      // branch built must not lose that want just because the
+      // in-flight run was the boot measurement (build:false).
+      if (buildBranch) state.routeDetectBuildWanted = true;
+      return state.routeDetectPromise;
+    }
+    state.routeDetectBuildWanted = buildBranch;
+    // Never measure over a take or a lab run — the clicks would
+    // pollute the take's audio and the lab's measurement.
+    if (state.recording || state.calibrating) return Promise.resolve(outputMode());
+    state.routeDetecting = true;
+    state.routeDetectAttempted = true;
+    renderCalibration(); // the status line says "Listening…" while it measures
+    // The clicks must not loop back through a live monitor into
+    // the measurement — tear the branch down; updateMonitor
+    // rebuilds the right one when the mode lands below.
+    if (state.monitor) dropMonitorBranch(state.monitor);
+    state.routeDetectPromise = PS.audio.runClickTest({
+      count: PS.calibrate.CLICK_COUNT,
+      spacingSeconds: PS.calibrate.CLICK_SPACING,
+      firstDelaySeconds: PS.calibrate.FIRST_CLICK_DELAY,
+      progressText: 'Listening to find out where the sound goes — keep still…'
+    }).then(function (report) {
+      var heard = report && typeof report.detected === 'number' ? report.detected : 0;
+      var minHeard = (PS.calibrate && PS.calibrate.MINIMUM_CLICKS_DETECTED) || 3;
+      // v55 (QUEUE #179, v172): "heard" must mean the CLICKS came
+      // back, not that something loud happened in each window. A
+      // real round trip is one path — the delays cluster tightly
+      // (the lab's clap test passes at <= 10 ms spread). Ambient
+      // sound (room noise, music, a bursty test tone) trips the
+      // onset finder in every window too, but its delays scatter
+      // across the whole 500 ms search window (measured on the
+      // headless fake mic: 32/132/232/332/432 ms, median 232 ms) —
+      // and that bogus median then saved as a calibration, marked
+      // the route slow, and killed the monitor. Require at least
+      // minHeard delays within 50 ms of the median before the
+      // clicks count as heard; scattered onsets fall back to the
+      // safe route with no calibration saved, exactly like a
+      // failed measurement.
+      var consistent = false;
+      if (report && typeof report.medianMs === 'number' && report.delaysMs && report.delaysMs.length) {
+        var near = 0;
+        for (var di = 0; di < report.delaysMs.length; di++) {
+          if (Math.abs(report.delaysMs[di] - report.medianMs) <= 50) near += 1;
+        }
+        consistent = near >= minHeard;
+      }
+      var mode = (heard >= minHeard && consistent) ? 'speaker' : 'headphones';
+      state.outputMode = mode;
+      state.routeDetecting = false;
+      // The device has been measured now, whichever route it is —
+      // clear the new-device prompt and mark the mic seen.
+      var settings = PS.audio.micSettings ? PS.audio.micSettings() : null;
+      if (settings && settings.deviceId) PS.store.markDeviceSeen(settings.deviceId);
+      state.newDeviceDetected = false;
+      // v55 (QUEUE #179, v182 L1b-b): save the measured delay whenever
+      // one was measured (a positive median within the plausible max),
+      // even when report.ok is false. report.ok also requires the delay
+      // to clear the 5 ms MIN_PLAUSIBLE floor — a loopback / very fast
+      // route measures ~0–2 ms, so ok is false even though the clicks
+      // WERE heard (mode=speaker) and the median is a real measurement.
+      // Saving nothing leaves activeCal null, which breaks the beat
+      // offset AND the slow-route check. A small delay is harmless
+      // (2 ms of offset is inaudible, and it is clearly not slow); a
+      // delay above the 600 ms plausible max is still rejected as bogus.
+      // The consistency gate above applies here too: a scattered
+      // median is not a measurement, so nothing is saved for it.
+      if (consistent && report && typeof report.medianMs === 'number' && report.medianMs > 0 && report.medianMs <= 600) {
+        // The same measurement gives the round-trip latency — save
+        // it as the active calibration exactly as the lab does, so
+        // the beat offset + the slow-route check read it.
+        saveLabCalibration('Auto-detect — ' + mode, { clapMedianMs: report.medianMs, inputSampleRate: PS.audio.sampleRate() }, PS.audio.contextInfo ? PS.audio.contextInfo() : null);
+      }
+      renderCalibration();
+      var buildWanted = buildBranch || state.routeDetectBuildWanted;
+      state.routeDetectBuildWanted = false;
+      if (buildWanted) updateMonitor();
+      updateTransport();
+      return mode;
+    }).catch(function (err) {
+      // A failed measurement falls back to the safe route (never
+      // guess speaker without hearing the clicks back) and does
+      // not loop — the next route change or toggle re-runs it.
+      console.warn('Route detection failed:', err);
+      state.outputMode = 'headphones';
+      state.routeDetecting = false;
+      renderCalibration();
+      var buildWantedOnFail = buildBranch || state.routeDetectBuildWanted;
+      state.routeDetectBuildWanted = false;
+      if (buildWantedOnFail) updateMonitor();
+      updateTransport();
+      return 'headphones';
+    });
+    return state.routeDetectPromise;
+  }
+  PS.detectOutputRoute = detectOutputRoute;
+
+  /* Drops one live monitor branch (fade first, no click) and nulls
+   * state.monitor when it is that branch. Factored out of
+   * updateMonitor (which had the same fade twice: the wrong-kind
+   * leg and the not-wanted leg) so the route detection can tear the
+   * branch down before its click test without duplicating it a
+   * third time. The delayed drop touches only the passed branch's
+   * own nodes; maybeCloseMic runs once the nodes are gone.
+   */
+  function dropMonitorBranch(mon) {
+    if (!mon) return;
+    if (state.monitor === mon) state.monitor = null;
+    if (mon.waveTimer) clearInterval(mon.waveTimer);
+    livePeaks = [];
+    livePeakAccum = 0;
+    drawLiveWave();
+    drawFxWave();
+    PS.audio.ensureContext().then(function (ctx) {
+      try { mon.gain.gain.setTargetAtTime(0, ctx.currentTime, 0.01); } catch (e) { /* ignore */ }
+      setTimeout(function () {
+        try { mon.source.disconnect(); } catch (e) { /* ignore */ }
+        try { mon.gain.disconnect(); } catch (e) { /* ignore */ }
+        try { if (mon.analyser) mon.analyser.disconnect(); } catch (e) { /* ignore */ }
+        // Step 4A (v13.4): one call drops the whole chain
+        // (tune, worklet, EQ, echo) with the monitor.
+        try { mon.chain.disconnect(); } catch (e) { /* ignore */ }
+        maybeCloseMic();
+      }, 120);
+    }).catch(function () {
+      try { mon.source.disconnect(); } catch (e) { /* ignore */ }
+      try { mon.gain.disconnect(); } catch (e) { /* ignore */ }
+      try { if (mon.analyser) mon.analyser.disconnect(); } catch (e) { /* ignore */ }
+      try { mon.chain.disconnect(); } catch (e) { /* ignore */ }
+      maybeCloseMic();
+    });
   }
 
   /* Plays the take (tuned) against the beat, both from the anchor.
@@ -5848,31 +6382,27 @@
     updateTransport(); // the beat arriving (or leaving) changes what Play can do
   }
 
-  /* v32 (QUEUE #110) — Setup simplify: the mode is two big buttons
-   * now (not radios), the cal list + measure box + new-device
-   * banner are gone, and the only calibration line left is one
-   * short status line (#cal-status-line). The lab test is the
-   * measurement — when it saves a calibration, this line says so;
-   * when a pair of headphones the app has never seen appears, it
-   * points at the test instead of a banner. Called on boot, on
-   * every Setup open (showSetup), after a lab run, on a mode
-   * change, and when a new device appears.
+  /* v32 (QUEUE #110) — Setup simplify: the cal list + measure box
+   * + new-device banner are gone, and the only calibration line
+   * left is one short status line (#cal-status-line). The lab test
+   * is the measurement — when it saves a calibration, this line
+   * says so; when a pair of headphones the app has never seen
+   * appears, it points at the test instead of a banner. v54
+   * (Decision 2): the route detection reports here too — while the
+   * click test is listening, the line says so (the clicks are
+   * audible; he should know what they are for). The mode itself is
+   * NOT shown here — it lives in Setup as plain text, from the
+   * detected route. Called on boot, on every Setup open
+   * (showSetup), after a lab run, after a route detection, and when
+   * a new device appears.
    */
   function renderCalibration() {
-    var mode = PS.store.outputMode();
-    var hpBtn = $('mode-headphones-btn');
-    var spBtn = $('mode-speaker-btn');
-    if (hpBtn) hpBtn.setAttribute('aria-pressed', mode === 'headphones' ? 'true' : 'false');
-    if (spBtn) spBtn.setAttribute('aria-pressed', mode === 'speaker' ? 'true' : 'false');
-    if (hpBtn) hpBtn.classList.toggle('active', mode === 'headphones');
-    if (spBtn) spBtn.classList.toggle('active', mode === 'speaker');
-    var note = $('speaker-note');
-    if (note) note.style.display = mode === 'speaker' ? '' : 'none';
-
     var line = $('cal-status-line');
     if (!line) return;
-    if (mode === 'speaker') {
-      line.textContent = '';
+    // While the route is being measured, say so — the clicks are
+    // audible, and he should know what they are for.
+    if (state.routeDetecting) {
+      line.textContent = 'Listening — finding out where the sound goes…';
       return;
     }
     // Step 0C — a pair of headphones the app has never seen appeared.
@@ -5914,26 +6444,38 @@
    * <button>s, so the lane's pointerdown handler (which returns
    * early for buttons) never treats a volume tap as a select or a
    * scrub, and the beat row's import-click never fires from one.
-   * PLACEMENT (v40 fix, after the v163 batch caught it): the
-   * control is a narrow column at the row's RIGHT edge, AFTER the
-   * lane — NOT in the label. The first build stacked it in the
-   * label and the label ran ~86 px in a 64 px row, clipping the
-   * row name by 11 px (cdp-v133 check 0, in-batch). The label
-   * stays at its v13.3 ~60 px (icon + name + sub), and the side
-   * column's stacked + / value / − (~52 px) fits the row height
-   * without touching the label.
+   * PLACEMENT (v40 fix, after the v163 batch caught it; v52 QUEUE
+   * #171 redesign): the control is a dedicated WIDE column at the
+   * row's RIGHT edge, AFTER the lane — NOT in the label. The first
+   * build stacked it in the label and the label ran ~86 px in a 64 px
+   * row, clipping the row name by 11 px (cdp-v133 check 0, in-batch).
+   * The v40 fix made it a narrow 36 px side column (stacked + / value
+   * / − / mute, 28x18 px buttons, 1 px gaps) — and Denasse, live v51
+   * video Nov 28 ~08:45, showed those buttons overlapping each other
+   * and impossible to tell apart. v52 rebuilds it: the % in plain
+   * percent on top (18 px), then one row of three 44 px tap targets
+   * (−, +, mute), 4 px apart, in a 140 px column; the row is 88 px
+   * tall to hold them. The label stays at its v13.3 ~60 px (icon +
+   * name + sub), untouched.
    */
   function layerVolumeControl(kind) {
     var wrap = el('div', 'layer-vol' + (PS.store.layerMuted(state.session, kind) ? ' muted' : ''));
     wrap.setAttribute('data-track', kind);
     var name = kind === 'beat' ? 'Beat' : trackName(kind);
+    var value = el('span', 'layer-vol-value', String(PS.store.layerVolume(state.session, kind)) + '%');
+    value.setAttribute('data-track', kind);
+    wrap.appendChild(value);
+    // v52 (QUEUE #171): the three tap targets in ONE row — −, +, mute —
+    // each 44 px square, 4 px apart, so no two buttons ever touch.
+    // Was: four 28x18 px controls stacked in a 36 px column with 1 px
+    // gaps (Denasse, live v51 video: "the buttons on the right are all
+    // overlapping each other"). The % sits above the row, big and clear.
+    var btnRow = el('div', 'layer-vol-btns');
     var minus = el('button', 'layer-vol-btn', '−');
     minus.type = 'button';
     minus.setAttribute('aria-label', name + ' quieter');
     minus.setAttribute('data-track', kind);
     minus.setAttribute('data-dir', '-1');
-    var value = el('span', 'layer-vol-value', String(PS.store.layerVolume(state.session, kind)) + '%');
-    value.setAttribute('data-track', kind);
     var plus = el('button', 'layer-vol-btn', '+');
     plus.type = 'button';
     plus.setAttribute('aria-label', name + ' louder');
@@ -5945,9 +6487,6 @@
         changeLayerVolume(kind, Number(btn.getAttribute('data-dir')));
       });
     });
-    wrap.appendChild(minus);
-    wrap.appendChild(value);
-    wrap.appendChild(plus);
     // v49 (QUEUE #154): one-tap mute on the row, beside the
     // stepper — the speaker silences this layer live and brings
     // it back at its remembered level. The button carries the
@@ -5963,7 +6502,10 @@
       ev.stopPropagation();
       toggleLayerMute(kind);
     });
-    wrap.appendChild(mute);
+    btnRow.appendChild(minus);
+    btnRow.appendChild(plus);
+    btnRow.appendChild(mute);
+    wrap.appendChild(btnRow);
     return wrap;
   }
 
@@ -7104,7 +7646,7 @@
       vocal.takes.forEach(function (t) {
         if (t.comp && t.compNumber >= compNumber) compNumber = t.compNumber + 1;
       });
-      var takeNumber = vocal.takes.length + 1;
+      var takeNumber = reserveTakeNumber(state.session, track, 1);
       var takeId = PS.store.newId();
       var baseName = takeFileBase(state.session.name, track, takeNumber, takeId);
       var sources = good.map(function (p) {
@@ -7225,7 +7767,7 @@
         compNumber: compNumber,
         compSources: sources.map(function (s) { return s.label; })
       };
-      return PS.db.saveTake({
+      return saveTakeVerified({
         id: takeId,
         sessionId: state.session.id,
         track: track,
@@ -7725,7 +8267,7 @@
     var soundEl = $('setup-sound-status');
     if (soundEl) soundEl.textContent = state.session.chainOn ? 'Full studio sound' : 'Light live sound';
     var hpEl = $('setup-headphones-status');
-    if (hpEl) hpEl.textContent = PS.store.outputMode() === 'speaker' ? 'Phone speaker' : 'Headphones';
+    if (hpEl) hpEl.textContent = outputMode() === 'speaker' ? 'Phone speaker' : 'Headphones';
   }
 
   /* v32 (QUEUE #110) — renderPerfReadout is gone with the Setup
@@ -7777,6 +8319,10 @@
     var shareBtn = $('transport-share');
     if (shareBtn) shareBtn.addEventListener('click', shareSelected);
     $('transport-headphones').addEventListener('click', toggleMonitor);
+    // v54 (Decision 2, Denasse 10:36 EST): there is NO mode switch
+    // to wire — the route is detected automatically by the click
+    // test (detectOutputRoute), never tapped and never stored.
+    // (The Sound-panel mode buttons are gone with the switch.)
     // v29: tap the overview strip to jump the line there — the
     // whole song at a glance, one tap to anywhere in it.
     $('overview-strip').addEventListener('pointerdown', function (event) {
@@ -7961,16 +8507,23 @@
     // v33 (QUEUE #115) — the Setup headphone buttons
     // (#mode-headphones-btn / #mode-speaker-btn) are gone: Setup
     // shows the mode as plain text ("Headphones" / "Phone
-    // speaker") and nothing here is tappable. The mode stays
-    // whatever is stored (PS.store.outputMode(), default
-    // 'headphones'); the audio routing reads it. (The v32
-    // two-big-buttons wiring is removed the same way.)
+    // speaker") and nothing here is tappable. The mode is the
+    // DETECTED route (detectOutputRoute, Decision 2 — Denasse
+    // 10:36 EST), 'headphones' while it is still unknown; the
+    // audio routing reads it. (The v32 two-big-buttons wiring is
+    // removed the same way.)
     $('error-dismiss').addEventListener('click', dismissError);
     $('error-retry').addEventListener('click', retryFailedTakeSave);
     // Phase 0 wiring.
     $('lab-back').addEventListener('click', closeLab);
     $('lab-run').addEventListener('click', startLabRun);
-    $('ideas-btn').addEventListener('click', toggleIdeas);
+    // v53 (Denasse, Nov 28 09:32 EST): the #ideas-btn button is gone
+    // from index.html — the Catch ideas row was removed, so there is
+    // nothing to wire here. The logger machinery (toggleIdeas /
+    // armLogger / saveLoggerTake, state.logger) stays dormant in
+    // app.js: updateIdeasUI guards `if (!btn) return;`, and with no
+    // button the logger can never arm. Tests arm it through
+    // PS.toggleIdeas (exposed below, v33 precedent).
     // v33 (QUEUE #115) — #lab-open, #backup-btn and
     // #clear-sent-btn are gone from Setup (no buttons on Setup).
     // The lab view itself stays (openLab/closeLab/startLabRun
@@ -8022,6 +8575,8 @@
     });
   }
   PS.switchSession = switchSession; // v33: exposed for the CDP tests (the Setup song dropdown is gone; tests switch songs programmatically)
+  PS.toggleIdeas = toggleIdeas; // v53: exposed for the CDP tests (the #ideas-btn button is gone; tests arm/save the logger programmatically)
+  PS.loggerArmed = function () { return !!state.logger; }; // v53: the arm probe the tests waited on the button label for
   PS.newSong = function (name) { // v33: what the Setup #new-song button did — create a song and switch to it live (the button is gone; tests call this)
     var s = PS.store.makeSession(name || 'New Song');
     state.sessions.push(s);
@@ -8279,7 +8834,11 @@
       showRecoverBar();
       return;
     }
-    var takeNumber = vocal.takes.length + 1;
+    // v54 (QUEUE #173 #14): a recovered take re-adopts the number it
+    // was born with (carried on the recovery record since v54); takes
+    // recorded before v54 carry no number and draw a fresh one. Either
+    // way the counter advances past it, so no later take collides.
+    var takeNumber = adoptTakeNumber(session, next.track, next.recovery && next.recovery.takeNumber);
     // v25 (QUEUE #59): the at-record sound identity for this take
     // (written when the first chunk landed), or null for takes
     // recorded before v25.
@@ -8476,7 +9035,7 @@
       showRecoverBar();
       return;
     }
-    PS.db.saveTake({
+    saveTakeVerified({
       id: next.takeId,
       sessionId: session.id,
       track: next.track,
@@ -8575,6 +9134,23 @@
     }
     wire();
     renderAll();
+    // v54 (Decision 2, Denasse 10:36 EST): the output route is
+    // DETECTED, not stored — measure it now when the mic is already
+    // allowed, so the monitor + the Setup line know the route
+    // before the first take. No surprise prompt: a first-ever user
+    // meets the mic prompt at the first record instead, and the
+    // detection runs then (take end / toggle / devicechange).
+    // permissions.query is missing on older browsers — then the
+    // detection simply waits for the first monitor-wanted moment.
+    // build:false — the boot detection MEASURES the route; it does
+    // not build the monitor branch (v11: the mic still opens only
+    // while a take is recording). The branch builds on the first
+    // take / toggle, as on v53.
+    if (navigator.permissions && navigator.permissions.query) {
+      navigator.permissions.query({ name: 'microphone' }).then(function (status) {
+        if (status && status.state === 'granted') detectOutputRoute({ build: false });
+      }).catch(function () { /* no permissions API — detection runs on demand */ });
+    }
     // v13.8-light: the heavy modules (tune DSP, key/tempo detect,
     // offline re-tune) parse AFTER first paint, on idle — and the
     // worklets warm up (fetch + compile) off the record tap.

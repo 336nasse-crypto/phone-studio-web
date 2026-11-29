@@ -9,11 +9,18 @@
  * - Input and output share the render timeline (worklet currentTime),
  *   so the calibration measurement and the pre-compensation math are
  *   identical to native — see MATH.md. No wall clock anywhere.
- * - getUserMedia constraints ask for RAW audio: echoCancellation,
- *   noiseSuppression, and autoGainControl all off. Safari may still
- *   process the signal; the mic test (frequency content) is the proof.
- *   The settings actually applied are read back with
- *   track.getSettings() on every take and logged (Step 1B).
+ * - TWO mic streams, two different processings (v51/v52, QUEUE
+ *   #167/#170): the TAKE stream (ensureMic) asks for RAW audio —
+ *   echoCancellation, noiseSuppression, and autoGainControl all OFF
+ *   — so the recorded take is never processed; the MONITOR stream
+ *   (ensureMonitorMic, speaker route only) asks for voice-chat
+ *   audio — echoCancellation + noiseSuppression + autoGainControl
+ *   ON, the same mechanism Muse / dot / Claude voice chat uses,
+ *   which is why his voice is loud and clear there and was quiet
+ *   here. Safari may still process the signal; the mic test
+ *   (frequency content) is the proof. The settings actually applied
+ *   are read back with track.getSettings() on every take and logged
+ *   (Step 1B).
  * - Safari CANNOT select the input device. If iOS routes the mic to
  *   the Bluetooth headset (HFP), the recording is low-quality. The app
  *   carries a plain-words warning about this (see app.js); no hacks
@@ -84,7 +91,9 @@
   var ctx = null;
   var workletReady = false;
   var masterGain = null; // one gain for all PLAYBACK — fixed at full (v40, QUEUE #124: the master slider is gone; the phone's hardware buttons are the overall volume)
-  var monitorGain = null; // B2 (v13.1): the live monitor's own gain, fixed at full like the master — one loudness everywhere he hears sound
+  var monitorGain = null; // v52 (QUEUE #170): the live monitor's own gain — the lead layer's audible level x MONITOR_MAKEUP. Was B2 (v13.1) fixed at full; Denasse Nov 28 ~08:45: 150% on Main vocal made ~1% difference, because the stepper never touched this gain.
+  // v52 (QUEUE #170): monitor makeup — the live voice gets +6 dB on top of the lead level, so he can hear himself over the beat on the speaker. The runaway guard watches the pre-chain branch gain, not this node, so the makeup cannot false-trip it. One constant to tune on his ear.
+  var MONITOR_MAKEUP = 2;
   var volumeLevel = 1; // v40: fixed at full — setVolume is gone (QUEUE #124); the level is remembered only so the gain nodes are built at 1.0
   // v40 (QUEUE #124): one gain per layer kind ('lead', 'adlibs',
   // 'harmonies', 'extra1'..., 'beat') — every playback player
@@ -95,6 +104,19 @@
   // the session at boot / song switch, so a tap rebalances live.
   var layerGains = {};
   var layerLevels = {};
+  // v54 (QUEUE #173 #5/#6/#13): RECORD IGNORES THE MUTE. A playback
+  // mute must never silence record-time sound — the live monitor, the
+  // beat he sings against, or the guide vocal on another track. While
+  // a take runs (recordMode), every layer plays at the level stored
+  // when the take started (recordLevels, frozen by beginRecordMode);
+  // a mute/stepper tap mid-take only records the REQUESTED level in
+  // layerLevels/pendingLevels, and endRecordMode applies it to the
+  // live nodes when the take ends — so playback after the take still
+  // respects the mute. effectiveLevel() is the one place that decides
+  // which level the graph hears.
+  var recordMode = false;
+  var recordLevels = {}; // kind -> percent frozen at record start
+  var pendingLevels = {}; // kind -> percent requested during the take
   var stream = null;
   var sourceNode = null;
   var sourceStream = null; // v45 (QUEUE #139): the stream sourceNode was built from — the graph rebuilds when it changes
@@ -103,7 +125,10 @@
   var micTrackLabel = ''; // v13.2 (item 4): the mic track's label (device name), cached when the mic opens
   // v51 (QUEUE #167): the speaker monitor's OWN mic stream — echoCancellation
   // ON. The take's stream above stays RAW (echoCancellation off) by design;
-  // this second stream exists only so the polished monitor can run live on
+  // v52 (QUEUE #170): noiseSuppression + autoGainControl are ON here too —
+  // the voice-chat processing (WebRTC AGC + NS) that makes his voice loud
+  // and clear in voice chat, and the reason he is quiet here without it.
+  // This second stream exists only so the polished monitor can run live on
   // the speaker without the speaker output feeding back into it. The
   // browser's AEC uses the speaker output as a reference and cancels it
   // from this stream. It is NEVER wired to the recorder graph or the
@@ -112,6 +137,22 @@
   // is not built at all — a monitor without AEC WILL squeal.
   var monitorStream = null;
   var monitorStreamSettings = null; // last monitor track.getSettings() reading
+  // Mic ownership (v55 hardening): every getUserMedia acquisition
+  // carries a generation token. closeMic/closeMonitorMic bump the
+  // generation, so a permission that resolves AFTER a teardown (or
+  // after a newer acquisition) stops its own tracks instead of
+  // becoming an orphan nobody owns. In-flight acquisitions are
+  // deduped: two rapid toggles share ONE getUserMedia call, so a
+  // superseded stream can never replace the cached reference and
+  // leak the first one (Dot's v51 A/B race).
+  var micGen = 0;
+  var micPending = null;
+  var monitorGen = 0;
+  var monitorPending = null;
+
+  function stopStreamTracks(s) {
+    try { s.getTracks().forEach(function (t) { t.stop(); }); } catch (err) { /* ignore */ }
+  }
   var sessionLog = []; // AudioSession type transitions (for take metadata)
 
   // Capture state (one capture at a time — calibration or take).
@@ -163,10 +204,12 @@
     }).then(function () {
       // The master gain for playback: built once, fed by every
       // layer gain (v40 — the per-layer gains feed this, not the
-      // players directly). B2 (v13.1): the live monitor gets its
-      // own gain at the SAME level — fixed at full, like the
-      // master. The calibration clicks stay direct: they are a
-      // measurement, not a sound he listens to.
+      // players directly). v52 (QUEUE #170): the live monitor gets
+      // its own gain at the LEAD layer's audible level x makeup —
+      // no longer fixed at full like the master, so the Main vocal
+      // stepper moves what he hears live. The calibration clicks
+      // stay direct: they are a measurement, not a sound he
+      // listens to.
       if (!masterGain) {
         masterGain = ctx.createGain();
         masterGain.gain.value = volumeLevel;
@@ -174,7 +217,13 @@
       }
       if (!monitorGain) {
         monitorGain = ctx.createGain();
-        monitorGain.gain.value = volumeLevel;
+        // v52 fix (cdp-v179 check 12): set the gain from the
+        // formula via updateMonitorGain(), NOT monitorGainValue() —
+        // that reads monitorGain.gain.value, which is the fresh
+        // node's default 1.0 once monitorGain exists, so the
+        // monitor started at 1.0 (the old quiet level) until the
+        // lead stepper was touched. Now it starts at lead% x 2.
+        updateMonitorGain();
         monitorGain.connect(ctx.destination);
       }
       return ctx;
@@ -191,18 +240,42 @@
     if (!ctx) return null;
     if (!layerGains[k]) {
       var g = ctx.createGain();
-      g.gain.value = layerLevel(k) / 100;
+      g.gain.value = effectiveLevel(k) / 100;
       g.connect(masterGain || ctx.destination);
       layerGains[k] = g;
     }
     return layerGains[k];
   }
 
+  // v54 (QUEUE #173 #5/#6/#13): the level the graph hears right now —
+  // the frozen record-start level during a take, the stored level
+  // otherwise. A muted layer's stored level is its unmuted percent
+  // (the mute is applied by setLayerLevel handing 0 to layerLevels,
+  // never by touching the stored percent).
+  function effectiveLevel(kind) {
+    var k = kind || 'lead';
+    if (recordMode && typeof recordLevels[k] === 'number') return recordLevels[k];
+    return layerLevel(k);
+  }
+
   function setLayerLevel(kind, pct) {
     var k = kind || 'lead';
     var v = Math.max(0, Math.min(150, Math.round(Number(pct) || 0)));
     layerLevels[k] = v;
+    // v54 (QUEUE #173 #5/#6/#13): during a take the requested level
+    // is REMEMBERED, not applied — the live node keeps the frozen
+    // record level until endRecordMode. A mute tap mid-take must not
+    // drop the monitor, the beat, or a guide vocal to 0 mid-line.
+    if (recordMode) {
+      pendingLevels[k] = v;
+      return v;
+    }
     if (layerGains[k]) layerGains[k].gain.value = v / 100;
+    // v52 (QUEUE #170): the live monitor follows the LEAD layer's
+    // audible level — the stepper he taps for his own voice now
+    // moves what he hears live. Mute (v49: the level is handed 0)
+    // mutes the monitor too; other layers never touch it.
+    if (k === 'lead') updateMonitorGain();
     return v;
   }
 
@@ -224,7 +297,68 @@
   function layerGainValue(kind) {
     var k = kind || 'lead';
     if (layerGains[k]) return layerGains[k].gain.value;
-    return layerLevel(k) / 100;
+    return effectiveLevel(k) / 100;
+  }
+
+  /* v52 (QUEUE #170): the live monitor's output level — the lead
+   * layer's audible level (0..150, 0 when muted — the v49 rule) x
+   * MONITOR_MAKEUP. The stored/computed value when the node does
+   * not exist yet; the live AudioParam once it does. The CDP suite
+   * reads this, not the stored number, so the test proves the
+   * monitor graph itself moves when he taps the stepper.
+   * v54 (QUEUE #173 #5): during a take the audible level is the
+   * frozen record-start level — a mid-take mute cannot drop it.
+   */
+  function monitorGainValue() {
+    if (monitorGain) return monitorGain.gain.value;
+    return volumeLevel * MONITOR_MAKEUP * (effectiveLevel('lead') / 100);
+  }
+
+  function updateMonitorGain() {
+    if (monitorGain) monitorGain.gain.value = volumeLevel * MONITOR_MAKEUP * (effectiveLevel('lead') / 100);
+  }
+
+  /* v54 (QUEUE #173 #5/#6/#13): record mode — the take plays at the
+   * STORED levels, ignoring the playback mute. beginRecordMode freezes
+   * the map the app passes (PS.store.layerVolumes: the unmuted stored
+   * percents) and applies it to every live node at once, so the beat,
+   * the guides and the monitor are all audible from the first block.
+   * A second begin while already recording is a no-op (the first
+   * freeze stands — a re-freeze mid-take would read the muted levels).
+   * endRecordMode restores the requested levels (layerLevels, which
+   * setLayerLevel kept updating during the take) to the live nodes, so
+   * playback after the take respects the mute again. The app calls
+   * begin before startTake and end when the take's players stop
+   * (finishTake's stopTake .then, and beginTake's catch).
+   */
+  function beginRecordMode(levels) {
+    if (recordMode) return;
+    recordMode = true;
+    recordLevels = {};
+    pendingLevels = {};
+    if (levels) Object.keys(levels).forEach(function (k) {
+      var v = Math.max(0, Math.min(150, Math.round(Number(levels[k]) || 0)));
+      recordLevels[k] = v;
+    });
+    Object.keys(recordLevels).forEach(function (k) {
+      if (layerGains[k]) layerGains[k].gain.value = recordLevels[k] / 100;
+    });
+    updateMonitorGain();
+  }
+
+  function endRecordMode() {
+    if (!recordMode) return;
+    recordMode = false;
+    recordLevels = {};
+    pendingLevels = {};
+    Object.keys(layerGains).forEach(function (k) {
+      layerGains[k].gain.value = layerLevel(k) / 100;
+    });
+    updateMonitorGain();
+  }
+
+  function isRecordMode() {
+    return recordMode;
   }
 
   /* The node playback players connect to: the master gain once the
@@ -236,10 +370,11 @@
     return ctx ? ctx.destination : null;
   }
 
-  /* B2 (v13.1): the node the live monitor connects to — its own
-   * gain, tied to the same volume level as playback. Before the
-   * context exists, the raw destination (callers only use it
-   * after ensureContext, so the gain is the normal case).
+  /* v52 (QUEUE #170): the node the live monitor connects to — its own
+   * gain, the lead layer's audible level x MONITOR_MAKEUP (was B2
+   * fixed at full). Before the context exists, the raw destination
+   * (callers only use it after ensureContext, so the gain is the
+   * normal case).
    */
   function monitorNode() {
     if (monitorGain) return monitorGain;
@@ -338,10 +473,12 @@
    */
   function ensureMic() {
     if (stream && stream.active) return Promise.resolve(stream);
+    if (micPending) return micPending; // one acquisition at a time — rapid callers share it
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       return Promise.reject(new Error('This browser cannot open the microphone.'));
     }
-    return navigator.mediaDevices.getUserMedia({
+    var gen = ++micGen;
+    micPending = navigator.mediaDevices.getUserMedia({
       audio: {
         echoCancellation: false,
         noiseSuppression: false,
@@ -349,6 +486,16 @@
         channelCount: 1
       }
     }).then(function (s) {
+      micPending = null;
+      if (gen !== micGen) {
+        // Superseded (closeMic ran, or a newer open won) while the
+        // permission was pending: this stream is nobody's — stop
+        // its tracks so the mic never stays open unowned.
+        stopStreamTracks(s);
+        if (stream && stream.active) return stream;
+        throw new Error('Microphone open was superseded.');
+      }
+      if (stream && stream !== s) stopStreamTracks(stream); // never orphan a replaced stream
       stream = s;
       var track = s.getAudioTracks()[0];
       // v35 (QUEUE #32): the mic can die mid-take (Bluetooth
@@ -389,7 +536,11 @@
       }
       setAudioSessionType('play-and-record');
       return s;
+    }).catch(function (err) {
+      micPending = null;
+      throw err;
     });
+    return micPending;
   }
 
   /* The last verified mic settings (track.getSettings()), or null
@@ -415,9 +566,12 @@
   /* v51 (QUEUE #167): the speaker monitor's mic — a SECOND getUserMedia
    * stream with echoCancellation ON, for the monitor source only. The
    * take's stream (ensureMic) stays RAW; this one is the AEC'd copy the
-   * polished monitor sings through on the speaker route. The browser's
-   * AEC takes the speaker output as its reference and subtracts it from
-   * this stream, so the monitor does not hear its own output back.
+   * polished monitor sings through on the speaker route. v52 (QUEUE
+   * #170): noiseSuppression + autoGainControl are ON here too — the
+   * voice-chat processing that makes his voice loud and clear in voice
+   * chat. The browser's AEC takes the speaker output as its reference
+   * and subtracts it from this stream, so the monitor does not hear
+   * its own output back.
    * Returns the cached stream while it is active (one AEC stream for
    * the context's life — a second open would ask the mic twice).
    * The caller MUST check monitorMicAecOn() after this resolves: if
@@ -429,17 +583,29 @@
    */
   function ensureMonitorMic() {
     if (monitorStream && monitorStream.active) return Promise.resolve(monitorStream);
+    if (monitorPending) return monitorPending; // one acquisition at a time — rapid toggles share it
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       return Promise.reject(new Error('This browser cannot open a second microphone.'));
     }
-    return navigator.mediaDevices.getUserMedia({
+    var gen = ++monitorGen;
+    monitorPending = navigator.mediaDevices.getUserMedia({
       audio: {
         echoCancellation: true,
-        noiseSuppression: false,
-        autoGainControl: false,
+        noiseSuppression: true,
+        autoGainControl: true,
         channelCount: 1
       }
     }).then(function (s) {
+      monitorPending = null;
+      if (gen !== monitorGen) {
+        // Superseded (closeMonitorMic ran, or a newer open won)
+        // while the permission was pending: stop this stream's
+        // tracks — a monitor mic must never stay open unowned.
+        stopStreamTracks(s);
+        if (monitorStream && monitorStream.active) return monitorStream;
+        throw new Error('Monitor microphone open was superseded.');
+      }
+      if (monitorStream && monitorStream !== s) stopStreamTracks(monitorStream);
       monitorStream = s;
       var track = s.getAudioTracks()[0];
       if (track && track.getSettings) {
@@ -458,13 +624,18 @@
       // into a dead track.
       if (track) {
         track.onended = function () {
-          monitorStream = null;
-          monitorStreamSettings = null;
+          // Identity-guarded: a stale stream ending must not drop
+          // a newer cached stream's reference (that would orphan it).
+          if (monitorStream === s) { monitorStream = null; monitorStreamSettings = null; }
         };
       }
-      try { s.oninactive = function () { monitorStream = null; monitorStreamSettings = null; }; } catch (e) { /* older browsers may not allow it */ }
+      try { s.oninactive = function () { if (monitorStream === s) { monitorStream = null; monitorStreamSettings = null; } }; } catch (e) { /* older browsers may not allow it */ }
       return s;
+    }).catch(function (err) {
+      monitorPending = null;
+      throw err;
     });
+    return monitorPending;
   }
 
   /* The last verified monitor-mic settings (track.getSettings()), or
@@ -492,8 +663,9 @@
    * mic must not stay open with nothing listening).
    */
   function closeMonitorMic() {
+    monitorGen += 1; // any pending open self-stops when it resolves
     if (!monitorStream) return false;
-    try { monitorStream.getTracks().forEach(function (t) { t.stop(); }); } catch (err) { /* ignore */ }
+    stopStreamTracks(monitorStream);
     monitorStream = null;
     monitorStreamSettings = null;
     return true;
@@ -528,6 +700,7 @@
    */
   function closeMic() {
     if (capture) return false; // a live capture owns the mic
+    micGen += 1; // any pending open self-stops when it resolves
     if (!stream) return false;
     try {
       stream.getTracks().forEach(function (t) { t.stop(); });
@@ -660,7 +833,32 @@
           // is ~one render quantum, so this is not a real wait.
           return capture.stopPromise.then(function () { return startCapture(onBlock, opts); });
         }
-        return Promise.reject(new Error('A recording is already running.'));
+        // v54 follow-up (QUEUE #180): a live capture that is NOT a
+        // take — the boot route detection's click test (~4.5 s),
+        // a lab segment — used to reject every other caller with
+        // "A recording is already running", and the caller (the
+        // lab run, the ideas logger, a direct capture) died with
+        // it instead of starting once the measurement landed.
+        // Wait a bounded time for the current capture to finish,
+        // then start fresh; a capture still live after the wait
+        // (a real take) still rejects with the same message, so
+        // two takes can never queue into each other. One wait
+        // only — the retry carries _captureWaited and rejects
+        // straight away if the mic is still busy.
+        if (opts && opts._captureWaited) {
+          return Promise.reject(new Error('A recording is already running.'));
+        }
+        var waitedOpts = {};
+        if (opts) { for (var k in opts) waitedOpts[k] = opts[k]; }
+        waitedOpts._captureWaited = true;
+        return new Promise(function (resolve) {
+          var deadline = Date.now() + 12000;
+          var poll = function () {
+            if (!capture || Date.now() >= deadline) { resolve(); return; }
+            setTimeout(poll, 100);
+          };
+          poll();
+        }).then(function () { return startCapture(onBlock, waitedOpts); });
       }
       if (!workletNode) return Promise.reject(new Error('The recorder could not start. Close the app and open it again.'));
       capture = {
@@ -1301,9 +1499,14 @@
     setLayerLevel: setLayerLevel,
     layerLevel: layerLevel,
     setLayerLevels: setLayerLevels,
+    // v54 (QUEUE #173 #5/#6/#13): record ignores the playback mute.
+    beginRecordMode: beginRecordMode,
+    endRecordMode: endRecordMode,
+    isRecordMode: isRecordMode,
     layerGainValue: layerGainValue,
+    monitorGainValue: monitorGainValue, // v52 (QUEUE #170): the live monitor's output level (lead x makeup) — the CDP suite reads the graph, not the label
     outputNode: outputNode,
-    monitorNode: monitorNode, // B2 (v13.1): the live monitor's gain — fixed at full, like the master
+    monitorNode: monitorNode, // v52 (QUEUE #170): the live monitor's gain — lead level x MONITOR_MAKEUP (was B2 fixed at full)
     decodeBeat: decodeBeat,
     decodeAudio: decodeAudio,
     createBuffer: createBuffer, // B10 (v13.1): buffer creation on the engine's context, no scratch context

@@ -230,9 +230,10 @@ button { -webkit-tap-highlight-color: transparent; font-family: inherit; }
 /* v31 (mockup 12 fix): the lanes scroll INSIDE the wrap now. The
  * rows used to spill past the wrap's bottom edge when the screen
  * was short (the Safari banner) and paint over the overview strip
- * and the Catch ideas row — that is how the beat lane and the ideas
- * button ended up on top of each other on Denasse's phone. With
- * overflow contained, the beat lane and the ideas row can never
+ * and the row below it — that is how the beat lane and the ideas
+ * button (removed v53) ended up on top of each other on Denasse's
+ * phone. With
+ * overflow contained, the beat lane and the row below it can never
  * overlap again. */
 .tracks-wrap {
   flex: 1 1 auto;
@@ -252,8 +253,11 @@ button { -webkit-tap-highlight-color: transparent; font-family: inherit; }
   flex: 1 1 0;
   /* Never shrink past legibility: the label needs ~64 px (icon +
    * name + sub + padding). Without this, a tall banner above the
-   * tracks squeezes the rows until the names clip mid-glyph. */
-  min-height: 64px;
+   * tracks squeezes the rows until the names clip mid-glyph.
+   * v52 (QUEUE #171): 88 px — the row's right control column is
+   * a % readout over three 44 px tap targets (−, +, mute), and
+   * 88 px is the shortest row that holds them without overlap. */
+  min-height: 88px;
   display: flex;
   align-items: stretch;
   background: var(--row);
@@ -326,7 +330,7 @@ button { -webkit-tap-highlight-color: transparent; font-family: inherit; }
   z-index: 2;
 }
 .row-more {
-  flex: 0 0 34px;
+  flex: 0 0 44px;
   background: none;
   border: none;
   color: var(--muted);
@@ -352,21 +356,59 @@ button { -webkit-tap-highlight-color: transparent; font-family: inherit; }
  * working area and the beat reads as the floor they sit on. */
 .track-row.beat-row {
   background: rgba(255, 255, 255, 0.03);
-  min-height: 44px;
-  flex: 0 0 auto;
+  /* v55 (QUEUE #179, v152/v153): the beat is the floor the voices sit
+   * on — darker AND thinner (mockup 12). The v52 #171 fix made it
+   * 88 px like the vocals (same 44 px control column), which broke
+   * the "thinner" cue (beatH==leadH 88) and pushed the beat 5 px
+   * into the overview strip. The beat keeps its 44 px tap targets
+   * but they run HORIZONTAL now (% + − + + + mute in one row), so
+   * the row is 52 px — thinner than the 88 px vocals — with no
+   * overlap and no lost control. The column widens to 170 px so
+   * the 44 px targets fit side by side with the %. AND the row
+   * must NOT flex-grow: the vocal rows are `flex: 1 1 0` and fill
+   * the wrap, so a growing beat row stretches to their height
+   * (108 px each) no matter its min-height. `flex: 0 0 auto`
+   * pins it to its content height (52 px) while the vocals
+   * share the rest. (First attempt: min-height alone — v152
+   * re-run still 108 px. Flex-grow was the real cause.) */
+  min-height: 52px;
   height: 52px;
+  flex: 0 0 52px;
 }
-.track-row.beat-row .wave-lane canvas { opacity: 0.55; }
-.track-row.beat-row .row-label .row-name { color: var(--muted); }
-/* v29: the beat row is only 52 px tall — the label (icon above
- * text, ~34 px, plus the sub) is ~56 px and the name clips 8 px
- * (v133 check 0). On the beat row the icon sits BESIDE the name,
- * so the label is ~38 px and fits. */
-.track-row.beat-row .row-label .row-name {
+/* v55 (QUEUE #179, v152/v153): the beat row's label is the tallest
+ * child — icon + name + sub + padding is ~60 px, which stretched
+ * the row to 62.79 px even after the flex fix (the 52 px min-height
+ * only sets a floor, not a ceiling). The beat is the floor, not a
+ * vocal: its sub-line (bpm / "tap to import") is hidden so the
+ * label is one line (~40 px) and the row pins to 52 px. The beat
+ * name still shows; the tempo lives in the top bar. */
+.track-row.beat-row .row-sub {
+  display: none;
+}
+/* v55 (QUEUE #179, v152/v153): the beat row's controls run in one
+ * horizontal row so the row can be 52 px. The % sits beside the
+ * buttons (not above them), and the column widens to 170 px so
+ * the three 44 px targets fit without overlap. Vocal rows keep
+ * the vertical 146 px column (v52 #171, v180). */
+.track-row.beat-row .layer-vol {
+  /* v54 follow-up (v180): 170 px left only ~34 px per button once
+   * the % readout took its ~41 px — the beat's − / + / mute were
+   * under the 44 px tap-target bar the vocal rows meet. 204 px
+   * fits the % + three true 44 px targets side by side. */
+  flex: 0 0 204px;
   flex-direction: row;
   align-items: center;
   gap: 6px;
+  padding: 4px 6px;
 }
+.track-row.beat-row .layer-vol-value {
+  font-size: 16px;
+}
+.track-row.beat-row .layer-vol-btns {
+  flex: 1 1 0;
+}
+.track-row.beat-row .wave-lane canvas { opacity: 0.55; }
+.track-row.beat-row .row-label .row-name { color: var(--muted); }
 
 /* v29: the + Add layer button sits in the lane column, under the
  * last vocal layer — it reads as "another voice row here", not a
@@ -677,34 +719,48 @@ button { -webkit-tap-highlight-color: transparent; font-family: inherit; }
 }
 
 /* v40 (QUEUE #124): per-layer volume — a + / − step control on the
- * layer row itself, tap-based, NOT a slider. A narrow column at the
- * row's RIGHT edge (after the lane, like .row-more): + on top, the
- * level, − below — stacked, ~52 px tall, so it fits the row height
- * without touching the label. The value is the level in plain
- * percent (100% is the level the layer recorded at). Do NOT move
- * this into .row-label: the label runs ~60 px in a 64 px row
- * already (v13.3), and the stacked control in the label clipped
- * the row name by 11 px (cdp-v133 check 0 caught it in the v163
- * batch). */
+ * layer row itself, tap-based, NOT a slider. v52 (QUEUE #171):
+ * a DEDICATED WIDE column at the row's RIGHT edge (after the lane,
+ * like .row-more): the level in plain percent on top, then one row
+ * of three big tap targets — −, +, mute — each 44 px square, so no
+ * two buttons ever touch and a fingertip cannot hit the wrong one.
+ * The old 36 px column stacked four 28x18 px buttons with 1 px gaps
+ * (Denasse, live v51 video: "the buttons on the right are all
+ * overlapping each other"). Do NOT move this into .row-label: the
+ * label runs ~60 px in a 64 px row already (v13.3), and the stacked
+ * control in the label clipped the row name by 11 px (cdp-v133
+ * check 0 caught it in the v163 batch). */
 .layer-vol {
-  flex: 0 0 36px;
+  /* 146 px = 140 px of buttons (3 x 44 + 2 x 4 gaps) + 6 px left
+   * breathing room against the lane. The 6 px padding eats the
+   * content box, so a 140 px column only yields 42 px buttons
+   * (cdp-v180 run 1) — the column must be 146 px for true 44 px
+   * targets. */
+  flex: 0 0 146px;
   display: flex;
   flex-direction: column;
-  align-items: center;
+  align-items: stretch;
   justify-content: center;
-  gap: 1px;
-  padding: 2px 0;
+  gap: 6px;
+  padding: 6px 0 6px 6px;
+}
+/* v52 (QUEUE #171): the three tap targets in one row — −, +, mute —
+ * each 44 px square, 4 px apart, so their rects never intersect. */
+.layer-vol-btns {
+  display: flex;
+  gap: 4px;
 }
 .layer-vol-btn {
-  flex: 0 0 18px;
-  width: 28px;
-  height: 18px;
+  flex: 1 1 0;
+  width: auto;
+  height: 44px;
+  min-height: 44px;
   padding: 0;
   border: 1px solid var(--line);
-  border-radius: 6px;
+  border-radius: 10px;
   background: var(--card);
   color: var(--text);
-  font-size: 14px;
+  font-size: 18px;
   font-weight: 700;
   line-height: 1;
   cursor: pointer;
@@ -717,11 +773,11 @@ button { -webkit-tap-highlight-color: transparent; font-family: inherit; }
   color: #fff;
 }
 /* v49 (QUEUE #154): the mute button — same size as the stepper
- * buttons, below the +. Muted is filled, like :active, so the
+ * buttons, beside them in the row. Muted is filled, like :active, so the
  * state reads at a glance; the % dims with it. */
 .layer-mute-btn svg {
-  width: 14px;
-  height: 14px;
+  width: 20px;
+  height: 20px;
   display: block;
 }
 .layer-mute-btn.muted {
@@ -734,8 +790,8 @@ button { -webkit-tap-highlight-color: transparent; font-family: inherit; }
 .layer-vol-value {
   flex: 0 0 auto;
   text-align: center;
-  font-size: 10px;
-  font-weight: 700;
+  font-size: 18px;
+  font-weight: 800;
   font-variant-numeric: tabular-nums;
   color: var(--text);
   white-space: nowrap;
@@ -873,8 +929,8 @@ button { -webkit-tap-highlight-color: transparent; font-family: inherit; }
 }
 
 /* --------------------------------------------------------------- live strip */
-/* v13.1 (F1) — the live strip is IN FLOW now, between the ideas
- * row and the transport: it pushes the track rows up (they shrink
+/* v13.1 (F1) — the live strip is IN FLOW now, between the overview
+ * strip and the transport: it pushes the track rows up (they shrink
  * — .tracks-wrap is flex: 1 1 auto) instead of floating over them.
  * The old absolute card sat on top of the Beat row label and the
  * top of the preset pills for the whole take — exactly when he
@@ -885,11 +941,23 @@ button { -webkit-tap-highlight-color: transparent; font-family: inherit; }
   background: rgba(10, 10, 16, .92);
   border: 1px solid var(--line);
   border-radius: 12px;
-  padding: 8px 12px;
+  /* v54 follow-up (v131 F1): tighter padding/gap — every pixel
+   * this strip takes is a pixel the track rows lose while
+   * recording, and at 390x844 with the home banner up the rows
+   * overflowed the wrap and the beat row slid under this strip. */
+  padding: 6px 12px;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
+}
+/* v54 follow-up (v131 F1): while a take records (the live strip
+ * is up), the home-screen banner steps aside — it is a one-time
+ * warning, not mid-take information, and its ~55 px pushed the
+ * beat row out of the tracks wrap at phone size. It comes back
+ * with the strip hidden (unless dismissed, as before). */
+.studio-view:has(#live-strip[style*="flex"]) #home-banner {
+  display: none !important;
 }
 .live-dot { color: var(--record); animation: blink 1s steps(2, start) infinite; }
 @keyframes blink { 50% { opacity: .15; } }
@@ -929,7 +997,10 @@ button { -webkit-tap-highlight-color: transparent; font-family: inherit; }
 .live-wave {
   flex: 1 1 100%;
   width: 100%;
-  height: 40px;
+  /* v54 follow-up (v131 F1): 28 px on screen (the canvas bitmap
+   * stays 360x40 — the bars just render a little shorter) so
+   * the strip + banner + rows fit at 390x844 while recording. */
+  height: 28px;
   display: block;
 }
 
@@ -1408,7 +1479,7 @@ input[type="radio"] { width: 22px; height: 22px; accent-color: var(--purple); fl
   .btn-record.recording, .live-dot { animation: none; }
 }
 
-/* --- Phase 0 (v11): banners, ideas logger, route lab --- */
+/* --- Phase 0 (v11): banners, route lab --- */
 
 /* Compact by design: a banner sits above the tracks in a fixed-height
  * column, and every pixel it takes is a pixel the track rows lose.
@@ -1432,19 +1503,9 @@ input[type="radio"] { width: 22px; height: 22px; accent-color: var(--purple); fl
   border-color: #8a7a2a;
 }
 
-.ideas-row {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 0 16px 12px;
-}
-.ideas-btn { flex-shrink: 0; }
-.ideas-btn.active {
-  background: var(--ok);
-  border-color: var(--ok);
-  color: #06210f;
-}
-#ideas-note { margin: 0; flex: 1; }
+/* v53 (Denasse, Nov 28 09:32 EST): the Catch ideas row is gone —
+ * .ideas-row / .ideas-btn / #ideas-note were removed with it.
+ * The logger machinery stays dormant in app.js (no button arms it). */
 
 .warning-note {
   background: #2a1a10;
@@ -1573,10 +1634,10 @@ input[type="radio"] { width: 22px; height: 22px; accent-color: var(--purple); fl
 }
 
 /* v46 (QUEUE #146) — short screens (landscape phone, ~390 px tall):
- * the studio column (topbar + ruler + lanes + overview + ideas +
+ * the studio column (topbar + ruler + lanes + overview +
  * transport, ~520 px) is taller than the viewport, so the lanes
  * collapsed to an 8 px sliver and the track canvases' rects spilled
- * past the lanes over the overview strip and the Catch ideas button
+ * past the lanes over the overview strip and the transport
  * (clipped by the wrap, so invisible — but the lanes were unusable,
  * and the beat row's label sat below the viewport). Let the view
  * scroll and give the lanes their full height instead: the rows fit
@@ -1585,7 +1646,10 @@ input[type="radio"] { width: 22px; height: 22px; accent-color: var(--purple); fl
  * under 500 px of height. */
 @media (max-height: 500px) {
   .studio-view { overflow-y: auto; }
-  /* Rows need ~302 px (3 vocal x 64 + beat 52 + add-layer ~34 +
-   * 4 x 6 gaps) + 8 px wrap padding = 310; 320 leaves headroom. */
-  .tracks-wrap { min-height: 320px; }
+  /* Rows need ~382 px (3 vocal x 88 + beat 52 + add-layer ~34 +
+   * 4 x 6 gaps) + 8 px wrap padding = 390; the v46 figure (320 px)
+   * predates v52's 88 px rows, so the canvases spilled past the
+   * wrap (v171: worst canvas bottom 595 > wrap bottom 506). 390
+   * leaves headroom. */
+  .tracks-wrap { min-height: 390px; }
 }

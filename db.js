@@ -70,8 +70,25 @@
     return dbPromise;
   }
 
+  // Every transaction is bounded (v55 hardening, QUEUE #190 trace):
+  // a transaction that never settles used to hang the save forever
+  // with no error and no retry. 10 s is far beyond any healthy
+  // local write; past it the caller gets a real rejection and the
+  // save-failure path (retry button / chunk recovery) takes over.
+  var TX_TIMEOUT_MS = 10000;
+
+  function withTimeout(promise, ms) {
+    return new Promise(function (resolve, reject) {
+      var timer = setTimeout(function () {
+        reject(new Error('Database timed out.'));
+      }, ms);
+      promise.then(function (v) { clearTimeout(timer); resolve(v); },
+        function (e) { clearTimeout(timer); reject(e); });
+    });
+  }
+
   function run(storeName, mode, fn) {
-    return open().then(function (db) {
+    return withTimeout(open().then(function (db) {
       return new Promise(function (resolve, reject) {
         var tx = db.transaction(storeName, mode);
         var store = tx.objectStore(storeName);
@@ -86,7 +103,7 @@
         tx.onerror = function () { reject(tx.error); };
         tx.onabort = function () { reject(tx.error || new Error('Transaction aborted.')); };
       });
-    });
+    }), TX_TIMEOUT_MS);
   }
 
   function put(storeName, value) {
@@ -125,19 +142,19 @@
     saveTakeChunk: function (chunk) { return put('takeChunks', chunk); },
     getTakeChunks: function (takeId) { return getAllByIndex('takeChunks', 'takeId', takeId); },
     getAllTakeChunks: function () {
-      return open().then(function (db) {
+      return withTimeout(open().then(function (db) {
         return new Promise(function (resolve, reject) {
           var tx = db.transaction('takeChunks', 'readonly');
           var req = tx.objectStore('takeChunks').getAll();
           req.onsuccess = function () { resolve(req.result || []); };
           req.onerror = function () { reject(req.error); };
         });
-      });
+      }), TX_TIMEOUT_MS);
     },
     deleteTakeChunks: function (takeId) {
       return getAllByIndex('takeChunks', 'takeId', takeId).then(function (rows) {
         if (!rows || rows.length === 0) return;
-        return open().then(function (db) {
+        return withTimeout(open().then(function (db) {
           return new Promise(function (resolve, reject) {
             var tx = db.transaction('takeChunks', 'readwrite');
             var store = tx.objectStore('takeChunks');
@@ -145,7 +162,7 @@
             tx.oncomplete = function () { resolve(); };
             tx.onerror = function () { reject(tx.error); };
           });
-        });
+        }), TX_TIMEOUT_MS);
       });
     },
     // --- Take recovery record (v25, QUEUE #59): the at-record

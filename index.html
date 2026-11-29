@@ -70,11 +70,6 @@
     <div id="overview-window" class="overview-window" aria-hidden="true"></div>
   </div>
 
-  <div id="ideas-row" class="ideas-row">
-    <button id="ideas-btn" class="btn ideas-btn">Catch ideas</button>
-    <p id="ideas-note" class="muted small">Tap once — the last 60 seconds are saved as a take.</p>
-  </div>
-
   <div id="live-strip" class="live-strip" style="display:none">
     <span class="live-dot" aria-hidden="true">●</span>
     <span id="record-timer" class="live-timer"></span>
@@ -176,6 +171,15 @@
     </div>
     <canvas id="fx-wave" class="fx-wave" width="360" height="48" aria-hidden="true"></canvas>
     <p id="fx-wave-hint" class="muted small">Sing to see your voice move here.</p>
+    <!-- v54 (Decision 2, Denasse 10:36 EST — Voloco Latency Detection
+         video): NO mode switch here, and none anywhere — the route
+         (headphones vs phone speaker) is DETECTED automatically by
+         the click test, never tapped and never stored. The mode
+         buttons + speaker note are gone with the switch.
+         v54 (#11): the calibration status line lives here — a new
+         pair of headphones points at the test from this line, and
+         the route detection reports here while it listens. -->
+    <p id="cal-status-line" class="muted small"></p>
     <!-- v29 (mockup 12): the sound strip lives here now, on the sound
          screen — not on the timeline. The ids stay the same
          (#preset-pills, #strength-slider) so the sound still works

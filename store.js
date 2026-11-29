@@ -26,7 +26,10 @@
   var CURRENT_KEY = 'ps.currentSession.v1';
   var CALIBRATIONS_KEY = 'ps.calibrations.v1';
   var ACTIVE_CAL_KEY = 'ps.activeCalibration.v1';
-  var MODE_KEY = 'ps.outputMode.v1'; // 'headphones' | 'speaker'
+  // v54 (QUEUE #173 #2): the monitor toggle survives a reload — the
+  // toggle lives in its own key (not in the session: it is a device
+  // preference, not a song setting). Absent = on (the v38 default).
+  var MONITOR_KEY = 'ps.monitorOn.v1';
   // v40 (QUEUE #124): per-layer volume lives WITH the layer — in
   // the session (session.layerVolumes, kind -> percent). No separate
   // key: a layer's level survives a reload exactly as long as the
@@ -184,6 +187,12 @@
       beatOriginalName: null,
       beatDuration: null,
       tracks: tracks,
+      // v54 (QUEUE #173 #14): the monotonic take counter, per track —
+      // the next take number to hand out, never derived from the list
+      // length (deleting a take must never reuse its number). Old
+      // sessions load without it; app.js ensureTakeCounters backfills
+      // it from the highest take on each track + 1.
+      nextTakeNumbers: {},
       // v29 (mockup 12): lanes added by the + Add layer button —
       // [{ kind, name, color }]. Old sessions load without it.
       extraTracks: [],
@@ -243,12 +252,20 @@
     } catch (e) { /* ignore */ }
   }
 
-  function outputMode() {
-    try { return localStorage.getItem(MODE_KEY) || 'headphones'; } catch (e) { return 'headphones'; }
+  // v54 (QUEUE #173 #2): the monitor toggle, persisted. Read at boot
+  // (app.js state.monitorOn), written on every toggle + every path
+  // that turns the monitor off for him (AEC refusal, runaway guard,
+  // failed start). A stored 'false' is the only off — any other value
+  // (including a corrupt one) reads as on, the safe default.
+  function monitorOn() {
+    try {
+      var v = localStorage.getItem(MONITOR_KEY);
+      return v === null ? true : v === 'true';
+    } catch (e) { return true; }
   }
 
-  function setOutputMode(mode) {
-    try { localStorage.setItem(MODE_KEY, mode); } catch (e) { /* ignore */ }
+  function setMonitorOn(on) {
+    try { localStorage.setItem(MONITOR_KEY, on ? 'true' : 'false'); } catch (e) { /* ignore */ }
   }
 
   // --- Per-layer volume (v40, QUEUE #124) — tap + / − on the layer
@@ -374,8 +391,8 @@
     deleteCalibration: deleteCalibration,
     activeCalibrationLabel: activeCalibrationLabel,
     setActiveCalibrationLabel: setActiveCalibrationLabel,
-    outputMode: outputMode,
-    setOutputMode: setOutputMode,
+    monitorOn: monitorOn,
+    setMonitorOn: setMonitorOn,
     layerVolume: layerVolume,
     setLayerVolume: setLayerVolume,
     layerVolumes: layerVolumes,

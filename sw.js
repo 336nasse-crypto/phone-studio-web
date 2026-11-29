@@ -3,7 +3,7 @@
  * ("./") because the site lives at a subpath (GitHub Pages), not a
  * domain root. Bump CACHE_NAME when the shell changes.
  */
-var CACHE_NAME = 'phone-studio-v51'; // v51: #167 speaker-live AEC monitor — dual-stream monitor (AEC mic on speaker, raw take) + runaway guard (app.js/audio.js)
+var CACHE_NAME = 'phone-studio-v55'; // v55: mic-ownership hardening (generation tokens, AEC-refusal cleanup), save read-back + DB timeout, deterministic wave fixture (tests only) // v54: #173 all 15 break-it fixes (index.html/app.js/audio.js/store.js) — Sound-panel output switch, persisted monitor toggle, explicit AEC refusal, live calibration guard, record-ignores-mute, chunkCount after drain, single-fed live wave, logger silence check, page-hidden reason, devicechange re-evaluation, flatness runaway guard, monotonic take numbers, logger storage gate
 var SHELL = [
   './',
   './index.html',
