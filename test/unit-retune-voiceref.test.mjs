@@ -160,5 +160,12 @@ test('voice-ref: missing file, bad JSON, wrong schema, network error and no fetc
     const ref = await withFetch(fake, () => vr.load('x.json'));
     assert.equal(ref, null);
     assert.equal(vr.get(), null);
+    // isLoaded() means "a load attempt has finished", not "succeeded".
+    assert.equal(vr.isLoaded(), true);
   }
+});
+
+test('voice-ref: isLoaded() is false before any load attempt finishes', () => {
+  const vr = freshVoiceRef();
+  assert.equal(vr.isLoaded(), false);
 });
