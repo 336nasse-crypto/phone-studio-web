@@ -99,7 +99,8 @@
   }
 
   /* Decode a WAV file (ArrayBuffer) to mono float32 samples.
-   * Supports format 1 (PCM 8/16/24/32-bit) and format 3 (float32).
+   * Supports format 1 (PCM 8/16/24/32-bit) and format 3 (float32),
+ * plus WAVE_FORMAT_EXTENSIBLE (0xFFFE) whose SubFormat is PCM or float.
    * Stereo (or more channels) is mixed to mono by averaging, exactly
    * like ResidualVerifier.readMonoSamples in the native app.
    * Returns { samples: Float32Array, sampleRate: number, channels: number }
@@ -134,6 +135,17 @@
         channels = view.getUint16(chunkStart + 2, true);
         sampleRate = view.getUint32(chunkStart + 4, true);
         bitsPerSample = view.getUint16(chunkStart + 14, true);
+        if (audioFormat === 0xfffe) {
+          // WAVE_FORMAT_EXTENSIBLE (24-bit / multichannel DAW and phone
+          // exports): the real format is the first 2 bytes of the
+          // SubFormat GUID at offset 24, after cbSize (>= 22) at 16.
+          // 1 = PCM, 3 = IEEE float; anything else, or a truncated
+          // extension, is unsupported (0 falls through to null below).
+          var extOk = chunkSize >= 40 && chunkStart + 26 <= arrayBuffer.byteLength &&
+            view.getUint16(chunkStart + 16, true) >= 22;
+          var subFormat = extOk ? view.getUint16(chunkStart + 24, true) : 0;
+          audioFormat = subFormat === 1 || subFormat === 3 ? subFormat : 0;
+        }
       } else if (chunkId === 'data') {
         dataOffset = chunkStart;
         dataBytes = chunkSize;
@@ -142,6 +154,9 @@
       offset = chunkStart + chunkSize + (chunkSize % 2); // chunks are word-aligned
     }
     if (dataOffset < 0 || channels === 0 || sampleRate === 0) return null;
+    // A truncated file, or a streamed one whose data size was never
+    // filled in (0xFFFFFFFF), declares more bytes than it holds.
+    dataBytes = Math.min(dataBytes, arrayBuffer.byteLength - dataOffset);
 
     var bytesPerSample = Math.ceil(bitsPerSample / 8);
     var frameCount = Math.floor(dataBytes / (bytesPerSample * channels));
@@ -150,7 +165,11 @@
 
     var i, ch, pos;
     if (audioFormat === 3 && bitsPerSample === 32) {
-      var floats = new Float32Array(arrayBuffer, dataOffset, frameCount * channels);
+      // A Float32Array view needs a 4-byte-aligned offset; an odd
+      // chunk before data (fmt size 18, LIST) breaks that, so copy.
+      var floats = dataOffset % 4 === 0
+        ? new Float32Array(arrayBuffer, dataOffset, frameCount * channels)
+        : new Float32Array(arrayBuffer.slice(dataOffset, dataOffset + frameCount * channels * 4));
       if (channels === 1) {
         samples.set(floats);
       } else {

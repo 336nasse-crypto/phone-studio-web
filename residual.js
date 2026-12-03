@@ -131,7 +131,15 @@
       return { trimSamples: 0, residualSeconds: null, onsetCount: vocalOnsets.length, verdict: 'unverified-too-few-onsets' };
     }
 
-    // Match each vocal onset to its nearest beat onset.
+    return judgeOffsets(matchOffsets(vocalOnsets, beatOnsets), sampleRate);
+  }
+
+  /* Matches each vocal onset (aligned seconds) to its nearest beat
+   * onset; returns the offsets (vocal − beat, seconds) that are
+   * within MAX_MATCH_DISTANCE. Split out of verify() unchanged so the
+   * matching and the verdict can be tested on onset lists directly.
+   */
+  function matchOffsets(vocalOnsets, beatOnsets) {
     var offsets = [];
     for (var i = 0; i < vocalOnsets.length; i++) {
       var vocalOnset = vocalOnsets[i];
@@ -148,6 +156,13 @@
       var offset = vocalOnset - nearest;
       if (Math.abs(offset) <= MAX_MATCH_DISTANCE) offsets.push(offset);
     }
+    return offsets;
+  }
+
+  /* The verdict half of verify(): median offset, MAD gate, apply
+   * window. Returns the same object verify() does.
+   */
+  function judgeOffsets(offsets, sampleRate) {
     if (offsets.length < MINIMUM_ONSETS) {
       return { trimSamples: 0, residualSeconds: null, onsetCount: offsets.length, verdict: 'unverified-too-few-onsets' };
     }
@@ -189,6 +204,8 @@
     MAX_PLAUSIBLE_RESIDUAL: MAX_PLAUSIBLE_RESIDUAL,
     MAX_MAD: MAX_MAD,
     detectOnsets: detectOnsets,
+    matchOffsets: matchOffsets,
+    judgeOffsets: judgeOffsets,
     verify: verify
   };
 });

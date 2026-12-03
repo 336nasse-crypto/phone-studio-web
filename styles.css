@@ -1653,3 +1653,21 @@ input[type="radio"] { width: 22px; height: 22px; accent-color: var(--purple); fl
    * leaves headroom. */
   .tracks-wrap { min-height: 390px; }
 }
+
+/* Short portrait phones (iPhone 13 with Safari chrome = 664 px,
+ * iPhone SE = 667 px): the Beat row sat below the overview strip and
+ * the transport, so it needed a scroll to reach. Tighten the
+ * vertical chrome (banner, title, overview, transport, row gaps) so
+ * all four rows fit above the transport. Tap targets stay >= 44 px
+ * and vocal rows keep their 88 px minimum. */
+@media (max-height: 700px) and (min-height: 501px) {
+  .banner { padding: 6px 10px; margin: 4px 12px; }
+  .studio-view > .topbar { padding-top: calc(2px + env(safe-area-inset-top)); gap: 0; }
+  .studio-view .topbar-song #topbar-song-name { font-size: 21px; line-height: 1.1; }
+  .topbar-controls { gap: 4px; }
+  .track-rows { gap: 4px; }
+  .tracks-wrap { padding-bottom: 4px; }
+  .overview-strip { height: 24px; margin-bottom: 4px; }
+  .transport { padding: 4px 10px; margin-bottom: calc(6px + env(safe-area-inset-bottom)); }
+  .btn-record { width: 64px; height: 64px; min-width: 64px; min-height: 64px; }
+}

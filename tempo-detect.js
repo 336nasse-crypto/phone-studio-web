@@ -7,9 +7,14 @@
  *   1. Loudness envelope: RMS loudness in short slices (~11 ms).
  *   2. Onsets: where the loudness JUMPS up (a kick, a snare, a
  *      hat) — the rising edges only.
- *   3. Autocorrelation: slide the onset pattern against itself
- *      and see which shift lines the hits back up. The shift that
- *      lines up best is the beat period. Searched over 40-240 BPM.
+ *   3. Autocorrelation: slide the (lightly smoothed) onset pattern
+ *      against itself and see which shift lines the hits back up.
+ *      Peaks are refined to a fraction of a slice (parabolic
+ *      interpolation), weighted by a mild prior toward 80-160 BPM,
+ *      and then checked against 1/2 and 1/3 of the shift: if that
+ *      shorter shift lines up at least half as well, it is the real
+ *      beat and the first pick was a half/third-tempo multiple.
+ *      Primary pick from 60-200 BPM.
  *   4. The answer comes as a PAIR: the detected tempo and its
  *      half/double partner nearest 120 BPM (68 <-> 136), because
  *      a beat at 68 and a beat at 136 have the same pulse — the
@@ -43,7 +48,9 @@
   var MIN_BPM = 40;
   var MAX_BPM = 240;
   var SEARCH_MIN_BPM = 60; // primary search: the tempo is usually here
-  var SEARCH_MAX_BPM = 180;
+  var SEARCH_MAX_BPM = 200;
+  var PRIOR_CENTER_BPM = 113; // log-middle of 80..160 BPM
+  var FUNDAMENTAL_RATIO = 0.5; // a 1/2 or 1/3 lag this strong is the real beat
   var MAX_SECONDS = 60; // analyse at most the first 60 s
   var MIN_SECONDS = 2; // shorter than this, no tempo can be heard
 
@@ -87,6 +94,30 @@
     return out;
   }
 
+  /* Light smoothing of the onset curve ([1 2 3 2 1]/9). A hit whose
+   * true spacing is not a whole number of 512-sample slices lands
+   * sometimes in one slice, sometimes the next; without this the
+   * autocorrelation splits its peak between two lags and the
+   * half-tempo lag (twice as long, often closer to a whole number)
+   * can win. Smoothing makes neighbouring lags share the peak so it
+   * can be interpolated. */
+  function smooth(x) {
+    var n = x.length;
+    var out = new Float32Array(n);
+    var k = [1, 2, 3, 2, 1];
+    for (var i = 0; i < n; i++) {
+      var s = 0, w = 0;
+      for (var j = -2; j <= 2; j++) {
+        var t = i + j;
+        if (t < 0 || t >= n) continue;
+        s += k[j + 2] * x[t];
+        w += k[j + 2];
+      }
+      out[i] = s / w;
+    }
+    return out;
+  }
+
   /* Autocorrelation at one lag, normalised by the overlap length
    * (so long lags are not punished for having fewer pairs) and by
    * the zero-lag energy (so the value lands in 0..1). */
@@ -96,6 +127,43 @@
     var sum = 0;
     for (var i = 0; i < n; i++) sum += x[i] * x[i + lag];
     return (sum / n) / (energy0 / x.length);
+  }
+
+  /* Parabolic interpolation around integer lag l of the
+   * autocorrelation array ac: the fractional lag of the true peak
+   * and its height. */
+  function refinePeak(ac, l) {
+    if (l <= 0 || l >= ac.length - 1) return { lag: l, value: ac[l] };
+    var a = ac[l - 1], b = ac[l], c = ac[l + 1];
+    var den = a - 2 * b + c;
+    if (den >= 0) return { lag: l, value: b };
+    var d = 0.5 * (a - c) / den;
+    if (d > 0.5) d = 0.5;
+    if (d < -0.5) d = -0.5;
+    return { lag: l + d, value: b - 0.25 * (a - c) * d };
+  }
+
+  /* The strongest local peak of ac with integer lag in [lo, hi]. */
+  function peakNear(ac, lo, hi) {
+    lo = Math.max(1, lo);
+    hi = Math.min(ac.length - 2, hi);
+    var best = -1, bestV = -Infinity;
+    for (var l = lo; l <= hi; l++) {
+      if (ac[l] >= ac[l - 1] && ac[l] >= ac[l + 1] && ac[l] > bestV) {
+        bestV = ac[l];
+        best = l;
+      }
+    }
+    return best === -1 ? null : refinePeak(ac, best);
+  }
+
+  /* Mild tempo prior: a log-Gaussian over BPM centred on ~113 BPM
+   * (the middle of 80-160 on a log scale), one octave wide. It only
+   * breaks near-ties between a tempo and its half/double; a clearly
+   * stronger pulse still wins. */
+  function tempoPrior(bpm) {
+    var o = Math.log(bpm / PRIOR_CENTER_BPM) / Math.LN2;
+    return Math.exp(-0.5 * o * o);
   }
 
   function detectTempo(mono, sampleRate) {
@@ -109,30 +177,59 @@
     var peak = 0;
     for (var i = 0; i < env.length; i++) if (env[i] > peak) peak = env[i];
     if (peak < 1e-4) return empty('silent');
-    var ons = onsets(env);
+    var ons = smooth(onsets(env));
     var energy0 = 0;
     for (var j = 0; j < ons.length; j++) energy0 += ons[j] * ons[j];
     if (energy0 <= 0) return empty('no-onsets');
     var hopSeconds = HOP / sampleRate;
-    // Search lags for 40..240 BPM; the primary pick comes from
-    // 60..180 BPM (where a song tempo almost always is).
-    var minLag = Math.max(1, Math.floor((60 / MAX_BPM) / hopSeconds));
-    var maxLag = Math.floor((60 / MIN_BPM) / hopSeconds);
-    var searchMinLag = Math.max(1, Math.floor((60 / SEARCH_MAX_BPM) / hopSeconds));
-    var searchMaxLag = Math.floor((60 / SEARCH_MIN_BPM) / hopSeconds);
-    var bestLag = -1, bestScore = -1;
-    var bestInSearch = -1, bestInSearchScore = -1;
-    for (var lag = minLag; lag <= maxLag; lag++) {
-      var score = autocorrAt(ons, lag, energy0);
-      if (score > bestScore) { bestScore = score; bestLag = lag; }
-      if (lag >= searchMinLag && lag <= searchMaxLag && score > bestInSearchScore) {
-        bestInSearchScore = score;
-        bestInSearch = lag;
+    var lagOf = function (b) { return (60 / b) / hopSeconds; };
+    var bpmOf = function (l) { return 60 / (l * hopSeconds); };
+    // Primary pick from 60..200 BPM (where a song tempo almost
+    // always is); the autocorrelation is kept as an array so peaks
+    // can be refined to a fractional lag.
+    // (One slice of slack each side so a peak sitting right on the
+    // edge, e.g. 60 BPM = 93.75 slices at 48 kHz, is still found.)
+    var searchMinLag = Math.max(2, Math.floor(lagOf(SEARCH_MAX_BPM)) - 1);
+    var searchMaxLag = Math.ceil(lagOf(SEARCH_MIN_BPM)) + 1;
+    var acLen = Math.min(ons.length - 1, searchMaxLag + 2);
+    if (acLen <= searchMinLag + 1) return empty('too-short');
+    var ac = new Float32Array(acLen + 1);
+    for (var lag = 1; lag <= acLen; lag++) ac[lag] = autocorrAt(ons, lag, energy0);
+    ac[0] = ac[1]; // zero lag is not a candidate; keeps refinePeak sane
+    // 1. Best local peak, weighted by the mild prior.
+    var best = null, bestScore = -Infinity;
+    for (var l = Math.max(1, searchMinLag); l <= Math.min(acLen - 1, searchMaxLag); l++) {
+      if (!(ac[l] > 0 && ac[l] >= ac[l - 1] && ac[l] >= ac[l + 1])) continue;
+      var pk = refinePeak(ac, l);
+      var b = bpmOf(pk.lag);
+      if (b < SEARCH_MIN_BPM - 0.5 || b > SEARCH_MAX_BPM + 0.5) continue;
+      var sc = pk.value * tempoPrior(b);
+      if (sc > bestScore) { bestScore = sc; best = pk; }
+    }
+    if (!best || best.value <= 0) return empty('no-beat');
+    // 2. Fundamental check: if the lag at 1/2 (or 1/3) of the pick
+    //    also lines the hits up nearly as well, the pick was a
+    //    multiple of the real beat (half/third tempo) — take the
+    //    shorter one. A real subdivision (hats between kicks and
+    //    snares) scores well below this bar.
+    var changed = true;
+    while (changed) {
+      changed = false;
+      for (var k = 2; k <= 3; k++) {
+        var target = best.lag / k;
+        if (bpmOf(target) > SEARCH_MAX_BPM) continue;
+        var sub = peakNear(ac, Math.floor(target) - 1, Math.ceil(target) + 1);
+        if (sub && sub.value >= FUNDAMENTAL_RATIO * best.value &&
+            bpmOf(sub.lag) <= SEARCH_MAX_BPM) {
+          best = sub;
+          changed = true;
+          break;
+        }
       }
     }
-    if (bestInSearch === -1 || bestInSearchScore <= 0) return empty('no-beat');
-    var period = bestInSearch * hopSeconds;
+    var period = best.lag * hopSeconds;
     var bpm = Math.round((60 / period) * 10) / 10;
+    period = 60 / bpm;
     // The partner: the half/double on the other side of 100 BPM.
     // A 68 BPM beat and a 136 BPM beat pulse the same way; 120
     // pairs with 60, 140 with 70, 90 with 180. The detected tempo
@@ -151,7 +248,7 @@
     return {
       bpm: bpm,
       bpmAlt: Math.round(bpmAlt * 10) / 10,
-      confidence: Math.max(0, Math.min(1, bestInSearchScore)),
+      confidence: Math.round(Math.max(0, Math.min(1, best.value)) * 1000) / 1000,
       periodSeconds: period,
       gridStartOffsetSeconds: Math.round(gridOffset * 1000) / 1000,
       reason: null

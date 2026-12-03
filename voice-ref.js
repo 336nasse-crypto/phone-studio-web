@@ -51,7 +51,7 @@
   function load(url) {
     var target = url || DEFAULT_URL;
     var fetchFn = (typeof fetch !== 'undefined') ? fetch : null;
-    if (!fetchFn) return Promise.resolve(null);
+    if (!fetchFn) { loaded = true; return Promise.resolve(null); }
     return fetchFn(target).then(function (res) {
       if (!res || !res.ok) return null;
       return res.json().catch(function () { return null; });
@@ -60,10 +60,12 @@
       if (ref.schemaVersion !== 1) return null;
       if (!ref.pitch || typeof ref.pitch.medianHz !== 'number') return null;
       cached = ref;
-      loaded = true;
       return ref;
     }).catch(function () {
       return null;
+    }).then(function (ref) {
+      loaded = true; // any finished attempt — success, absent or invalid
+      return ref;
     });
   }
 

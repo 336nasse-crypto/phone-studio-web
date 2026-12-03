@@ -88,6 +88,27 @@
     return mag2 > 0 ? Math.sqrt(mag2) : 0;
   }
 
+  /* Note loudness that tolerates real-world tuning: Goertzel over
+   * consecutive frames one semitone-bin long (N = Q * rate / freq,
+   * Q = 1 / (2^(1/12) - 1)), magnitudes summed. The whole-signal
+   * Goertzel has a bin ~1/T Hz wide (0.02 Hz over 45 s), so a beat
+   * tuned a few cents off A440 lands in a sidelobe and its chroma
+   * turns to noise; a one-semitone bin keeps a note detuned by
+   * tens of cents at >90% while the next semitone up sits in the
+   * frame's first null. Sum of frames ~ A * length / 2, the same
+   * scale as the whole-signal magnitude of an exactly-tuned note.
+   */
+  var SEMITONE_Q = 1 / (Math.pow(2, 1 / 12) - 1);
+  function noteMagnitude(samples, freq, rate) {
+    var frame = Math.max(1, Math.round(SEMITONE_Q * rate / freq));
+    if (samples.length <= frame) return goertzel(samples, freq, rate);
+    var total = 0;
+    for (var start = 0; start + frame <= samples.length; start += frame) {
+      total += goertzel(samples.subarray(start, start + frame), freq, rate);
+    }
+    return total;
+  }
+
   /* Pearson correlation between two 12-element vectors. */
   function pearson(a, b) {
     var n = a.length;
@@ -143,7 +164,7 @@
     // Chroma: loudness per note name, summed across octaves.
     var chroma = new Float64Array(12);
     for (var midi = LOW_MIDI; midi <= HIGH_MIDI; midi++) {
-      var mag = goertzel(samples, midiToFreq(midi), rate);
+      var mag = noteMagnitude(samples, midiToFreq(midi), rate);
       chroma[midi % 12] += mag;
     }
     var total = 0;
