@@ -12,6 +12,13 @@ Outputs (run from anywhere; files land next to this script):
                 pixels black, so this one has no transparency.
   icon-192.png  Manifest icon (purpose "any"), rounded corners.
   icon-512.png  Manifest icon (purpose "any"), rounded corners.
+  icon-maskable-512.png
+                Manifest icon (purpose "maskable") for Android/Chrome
+                installs. Opaque full-bleed background in the icon's
+                background colour, with the artwork scaled to 80% about
+                the centre so it sits inside the maskable safe zone
+                (the central circle of 40% radius) and launcher
+                circle/squircle masks never clip it.
 
 Only <rect> elements (optionally inside <g fill=...>) are supported;
 anything else in icon.svg makes this script stop with an error rather
@@ -24,8 +31,15 @@ import xml.etree.ElementTree as ET
 import zlib
 
 SVG_NS = "{http://www.w3.org/2000/svg}"
-# (size, full_bleed)
-TARGETS = ((180, True), (192, False), (512, False))
+# Fraction of the canvas the artwork occupies in the maskable icon.
+MASKABLE_ART_SCALE = 0.8
+# (filename, size, full_bleed, art_scale)
+TARGETS = (
+    ("icon-180.png", 180, True, 1.0),
+    ("icon-192.png", 192, False, 1.0),
+    ("icon-512.png", 512, False, 1.0),
+    ("icon-maskable-512.png", 512, True, MASKABLE_ART_SCALE),
+)
 
 
 def parse_color(value):
@@ -99,15 +113,18 @@ def png_chunk(kind, data):
     return chunk
 
 
-def render(size, view, bg, bars, full_bleed):
-    scale = view / size  # SVG units per output pixel
+def render(size, view, bg, bars, full_bleed, art_scale=1.0):
+    """Rasterise the icon. art_scale < 1 shrinks the bars about the
+    centre (the background stays full size) for the maskable safe zone."""
+    scale = view / size / art_scale  # SVG units per output pixel (bars)
+    centre = view / 2
     bg_color = bg[5]
     rows = bytearray()
     for y in range(size):
         rows.append(0)  # filter: none
-        sy = (y + 0.5) * scale
+        sy = centre + ((y + 0.5) * view / size - centre) / art_scale
         for x in range(size):
-            sx = (x + 0.5) * scale
+            sx = centre + ((x + 0.5) * view / size - centre) / art_scale
             alpha = 1.0 if full_bleed else coverage(sx, sy, bg, scale)
             if alpha <= 0.0:
                 rows += b"\x00\x00\x00\x00"
@@ -138,13 +155,15 @@ def render(size, view, bg, bars, full_bleed):
 def main():
     here = os.path.dirname(os.path.abspath(__file__))
     view, bg, bars = load_svg(os.path.join(here, "icon.svg"))
-    for size, full_bleed in TARGETS:
-        png = render(size, view, bg, bars, full_bleed)
-        path = os.path.join(here, f"icon-{size}.png")
+    for name, size, full_bleed, art_scale in TARGETS:
+        png = render(size, view, bg, bars, full_bleed, art_scale)
+        path = os.path.join(here, name)
         with open(path, "wb") as f:
             f.write(png)
-        print(f"{os.path.basename(path)}: {size}x{size}, {len(png)} bytes"
-              + (" (full-bleed, opaque)" if full_bleed else ""))
+        print(f"{name}: {size}x{size}, {len(png)} bytes"
+              + (" (full-bleed, opaque)" if full_bleed else "")
+              + (f" (artwork at {art_scale:.0%}, maskable safe zone)"
+                 if art_scale != 1.0 else ""))
     return 0
 
 
