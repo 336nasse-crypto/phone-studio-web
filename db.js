@@ -37,7 +37,7 @@
 
   function open() {
     if (dbPromise) return dbPromise;
-    dbPromise = new Promise(function (resolve, reject) {
+    var opening = dbPromise = new Promise(function (resolve, reject) {
       var request = indexedDB.open(DB_NAME, DB_VERSION);
       request.onupgradeneeded = function () {
         var db = request.result;
@@ -63,11 +63,48 @@
           db.createObjectStore('takeRecovery', { keyPath: 'takeId' });
         }
       };
-      request.onsuccess = function () { resolve(request.result); };
-      request.onerror = function () { reject(request.error); };
-      request.onblocked = function () { reject(new Error('Database is blocked.')); };
+      request.onsuccess = function () {
+        var db = request.result;
+        // e2e fix: never keep a dead connection cached. The browser
+        // can close it under the app (iOS "Connection to Indexed
+        // Database server lost", site data cleared) and a newer
+        // DB_VERSION in another tab asks it to close. Either way
+        // the next call must reopen — a cached closed connection
+        // made EVERY later save (and "Try saving again") fail with
+        // InvalidStateError until the app was reloaded.
+        db.onclose = function () { forget(opening); };
+        db.onversionchange = function () { db.close(); forget(opening); };
+        resolve(db);
+      };
+      request.onerror = function () { forget(opening); reject(request.error); };
+      request.onblocked = function () { forget(opening); reject(new Error('Database is blocked.')); };
     });
     return dbPromise;
+  }
+
+  // Drop a cached open() only if it is still the current one.
+  function forget(p) {
+    if (dbPromise === p) dbPromise = null;
+  }
+
+  // db.transaction() on a closing/closed connection throws
+  // InvalidStateError (the close event can lag the close). Forget
+  // that connection and retry ONCE on a fresh one. work(tx) runs in
+  // the same callback that created tx, so the transaction is still
+  // active when work issues its first request.
+  function withTx(storeName, mode, work) {
+    var current = open();
+    return current.then(function (db) {
+      var tx;
+      try {
+        tx = db.transaction(storeName, mode);
+      } catch (err) {
+        if (!err || err.name !== 'InvalidStateError') throw err;
+        forget(current);
+        return open().then(function (fresh) { return work(fresh.transaction(storeName, mode)); });
+      }
+      return work(tx);
+    });
   }
 
   // Every transaction is bounded (v55 hardening, QUEUE #190 trace):
@@ -88,9 +125,8 @@
   }
 
   function run(storeName, mode, fn) {
-    return withTimeout(open().then(function (db) {
+    return withTimeout(withTx(storeName, mode, function (tx) {
       return new Promise(function (resolve, reject) {
-        var tx = db.transaction(storeName, mode);
         var store = tx.objectStore(storeName);
         var result;
         try {
@@ -142,9 +178,8 @@
     saveTakeChunk: function (chunk) { return put('takeChunks', chunk); },
     getTakeChunks: function (takeId) { return getAllByIndex('takeChunks', 'takeId', takeId); },
     getAllTakeChunks: function () {
-      return withTimeout(open().then(function (db) {
+      return withTimeout(withTx('takeChunks', 'readonly', function (tx) {
         return new Promise(function (resolve, reject) {
-          var tx = db.transaction('takeChunks', 'readonly');
           var req = tx.objectStore('takeChunks').getAll();
           req.onsuccess = function () { resolve(req.result || []); };
           req.onerror = function () { reject(req.error); };
@@ -154,9 +189,8 @@
     deleteTakeChunks: function (takeId) {
       return getAllByIndex('takeChunks', 'takeId', takeId).then(function (rows) {
         if (!rows || rows.length === 0) return;
-        return withTimeout(open().then(function (db) {
+        return withTimeout(withTx('takeChunks', 'readwrite', function (tx) {
           return new Promise(function (resolve, reject) {
-            var tx = db.transaction('takeChunks', 'readwrite');
             var store = tx.objectStore('takeChunks');
             rows.forEach(function (r) { store.delete(r.key); });
             tx.oncomplete = function () { resolve(); };
